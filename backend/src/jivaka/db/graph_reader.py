@@ -2,6 +2,15 @@ from typing import Optional
 
 from falkordb import Graph
 
+from jivaka.ingestion.text_utils import display_filename
+
+
+def _with_display_name(document: dict) -> dict:
+    """Adds display_name (the originally-uploaded filename, without the
+    uuid prefix /ingest adds on disk) next to the stored filename, which
+    stays untouched - delete uses it to locate the file on disk."""
+    return {**document, "display_name": display_filename(document.get("filename", ""))}
+
 
 def list_documents(graph: Graph, limit: int = 50) -> list[dict]:
     """Most-recently-ingested documents first, for a simple browsing list -
@@ -10,7 +19,16 @@ def list_documents(graph: Graph, limit: int = 50) -> list[dict]:
         "MATCH (d:Document) RETURN d ORDER BY d.ingested_at DESC LIMIT $limit",
         params={"limit": limit},
     )
-    return [row[0].properties for row in result.result_set]
+    return [_with_display_name(row[0].properties) for row in result.result_set]
+
+
+def get_document(graph: Graph, doc_id: str) -> Optional[dict]:
+    """Just the Document node's own properties - for callers (like delete)
+    that don't need the full subgraph dump get_document_graph builds."""
+    result = graph.query("MATCH (d:Document {id: $doc_id}) RETURN d", params={"doc_id": doc_id})
+    if not result.result_set:
+        return None
+    return result.result_set[0][0].properties
 
 
 def get_document_graph(graph: Graph, doc_id: str) -> Optional[dict]:
@@ -20,7 +38,7 @@ def get_document_graph(graph: Graph, doc_id: str) -> Optional[dict]:
     doc_result = graph.query("MATCH (d:Document {id: $doc_id}) RETURN d", params={"doc_id": doc_id})
     if not doc_result.result_set:
         return None
-    document = doc_result.result_set[0][0].properties
+    document = _with_display_name(doc_result.result_set[0][0].properties)
 
     chunks_result = graph.query(
         "MATCH (:Document {id: $doc_id})-[:HAS_CHUNK]->(c:Chunk) RETURN c ORDER BY c.order",

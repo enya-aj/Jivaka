@@ -9,7 +9,9 @@ from rich.tree import Tree
 
 from jivaka.db.falkor_client import get_graph
 from jivaka.db.graph_reader import get_document_graph
+from jivaka.ingestion.embedding_backfill import backfill_chunk_embeddings
 from jivaka.ingestion.pipeline import ingest_document
+from jivaka.retrieval.retriever import Retriever
 
 app = typer.Typer(help="Jivaka ingestion CLI")
 console = Console()
@@ -44,11 +46,65 @@ def ingest(
     table.add_row("definitions matched", str(result.definitions_matched))
     table.add_row("definitions missing", str(result.definitions_missing))
     table.add_row("OCR pages used", str(result.ocr_pages_used))
+    table.add_row("chunks embedded", f"{result.chunks_embedded} / {result.chunk_count}")
     table.add_row("elapsed (s)", f"{result.elapsed_seconds:.2f}")
     console.print(table)
 
     if print_graph:
         _print_graph(result.document.id, graph)
+
+
+@app.command(name="embed-backfill")
+def embed_backfill(
+    doc_id: Optional[str] = typer.Option(None, "--doc-id", help="Only this document's chunks"),
+) -> None:
+    """Embed chunks that have no embedding yet (e.g. ingested before
+    retrieval existed), so they become reachable by vector search."""
+    graph = get_graph()
+
+    def on_batch(embedded: int, failed: int) -> None:
+        console.print(f"embedded {embedded}, failed {failed}")
+
+    embedded, failed = backfill_chunk_embeddings(graph, doc_id=doc_id, on_batch=on_batch)
+    colour = "red" if failed else "green"
+    console.print(f"[{colour}]Done: {embedded} chunks embedded, {failed} failed[/{colour}]")
+    if failed:
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def retrieve(
+    question: str = typer.Argument(..., help="Question to retrieve sources for"),
+    k: Optional[int] = typer.Option(None, "--k", help="Number of chunks (default RETRIEVAL_TOP_K)"),
+    doc_id: Optional[list[str]] = typer.Option(None, "--doc-id", help="Limit to these documents"),
+) -> None:
+    """Show the chunks, entities and definitions retrieval would hand the chat step."""
+    result = Retriever(get_graph()).retrieve(question, doc_ids=doc_id or None, k=k)
+
+    for warning in result.warnings:
+        console.print(f"[yellow]warning:[/yellow] {warning}")
+    if not result.chunks:
+        console.print("[red]No matching chunks[/red]")
+        raise typer.Exit(code=1)
+
+    table = Table(title=f"Retrieved for: {question}")
+    table.add_column("#")
+    table.add_column("document")
+    table.add_column("page")
+    table.add_column("similarity")
+    table.add_column("entity hits")
+    table.add_column("text")
+    for chunk in result.chunks:
+        similarity = "" if chunk.vector_similarity is None else f"{chunk.vector_similarity:.3f}"
+        table.add_row(
+            str(chunk.rank),
+            chunk.document_name,
+            "" if chunk.page_number is None else str(chunk.page_number),
+            similarity,
+            str(chunk.entity_hits),
+            _truncate(chunk.text, 80),
+        )
+    console.print(table)
 
 
 @app.command(name="graph-show")

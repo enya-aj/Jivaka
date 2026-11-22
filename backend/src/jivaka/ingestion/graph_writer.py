@@ -15,6 +15,11 @@ class GraphWriter:
         self.graph = graph
 
     def write_document(self, document: Document) -> None:
+        # status starts "processing" - mark_document_status flips it to
+        # "complete" once the full pipeline succeeds, so the recent-documents
+        # list can distinguish a still-in-progress document (which already
+        # exists here, written before any chunk is processed) from a
+        # finished one, rather than showing every Document the same way.
         self.graph.query(
             """
             MERGE (d:Document {id: $id})
@@ -22,7 +27,8 @@ class GraphWriter:
                 d.doc_type = $doc_type,
                 d.source_hash = $source_hash,
                 d.ocr_used = $ocr_used,
-                d.ingested_at = $ingested_at
+                d.ingested_at = $ingested_at,
+                d.status = coalesce(d.status, 'processing')
             """,
             params={
                 "id": document.id,
@@ -32,6 +38,18 @@ class GraphWriter:
                 "ocr_used": document.ocr_used,
                 "ingested_at": document.ingested_at.isoformat(),
             },
+        )
+
+    def set_document_summary(self, doc_id: str, summary: str) -> None:
+        self.graph.query(
+            "MATCH (d:Document {id: $id}) SET d.summary = $summary",
+            params={"id": doc_id, "summary": summary},
+        )
+
+    def mark_document_status(self, doc_id: str, status: str) -> None:
+        self.graph.query(
+            "MATCH (d:Document {id: $id}) SET d.status = $status",
+            params={"id": doc_id, "status": status},
         )
 
     def write_chunk(self, chunk: Chunk) -> None:
@@ -56,6 +74,14 @@ class GraphWriter:
                 "page_number": chunk.page_number,
                 "created_at": chunk.created_at.isoformat(),
             },
+        )
+
+    def set_chunk_embedding(self, chunk_id: str, embedding: list[float]) -> None:
+        # vecf32 makes this a vector value the Chunk vector index (see
+        # db/schema.py) picks up - a plain list property would be ignored.
+        self.graph.query(
+            "MATCH (c:Chunk {id: $id}) SET c.embedding = vecf32($embedding)",
+            params={"id": chunk_id, "embedding": embedding},
         )
 
     def write_entity(self, chunk_id: str, entity) -> None:
@@ -144,3 +170,21 @@ class GraphWriter:
             )
 
         return len(extraction.entities), len(extraction.relations), definitions_matched, definitions_missing
+
+    def delete_document_subgraph(self, doc_id: str) -> None:
+        """Removes a document's Document/Chunk/Entity nodes and every
+        relationship touching them (DETACH DELETE), used to clean up after a
+        cancelled ingestion. Never touches Definition nodes - those are
+        shared/deduplicated across documents (write_definition MERGEs on
+        normalized term + source, not on doc_id), so only the DEFINED_AS
+        edge pointing at a Definition is removed here, never the Definition
+        node itself."""
+        self.graph.query(
+            """
+            MATCH (d:Document {id: $doc_id})
+            OPTIONAL MATCH (d)-[:HAS_CHUNK]->(c:Chunk)
+            OPTIONAL MATCH (c)-[:MENTIONS]->(e:Entity)
+            DETACH DELETE d, c, e
+            """,
+            params={"doc_id": doc_id},
+        )

@@ -1,4 +1,4 @@
-from jivaka.db.graph_reader import list_documents
+from jivaka.db.graph_reader import get_document, list_documents
 
 
 class FakeNode:
@@ -32,7 +32,8 @@ def test_list_documents_returns_node_properties_in_order():
 
     result = list_documents(graph, limit=10)
 
-    assert result == docs
+    assert [d["id"] for d in result] == ["doc-1", "doc-2"]
+    assert [d["display_name"] for d in result] == ["a.txt", "b.txt"]
     cypher, params = graph.calls[0]
     assert "ORDER BY d.ingested_at DESC" in cypher
     assert params == {"limit": 10}
@@ -46,3 +47,31 @@ def test_list_documents_default_limit():
     assert result == []
     _, params = graph.calls[0]
     assert params["limit"] == 50
+
+
+def test_get_document_returns_properties_when_found():
+    doc = {"id": "doc-1", "filename": "abc123_report.pdf", "status": "complete"}
+    graph = FakeGraph(result_set=[[FakeNode(doc)]])
+
+    result = get_document(graph, "doc-1")
+
+    assert result == doc
+    cypher, params = graph.calls[0]
+    assert "MATCH (d:Document {id: $doc_id})" in cypher
+    assert params == {"doc_id": "doc-1"}
+
+
+def test_get_document_returns_none_when_not_found():
+    graph = FakeGraph(result_set=[])
+
+    assert get_document(graph, "does-not-exist") is None
+
+
+def test_list_documents_display_name_strips_upload_prefix_but_keeps_stored_filename():
+    stored = "f80e0b2664ba474da25043b779e3d04c_Exec-Summary 2017.pdf"
+    graph = FakeGraph(result_set=[[FakeNode({"id": "d", "filename": stored})]])
+
+    [doc] = list_documents(graph)
+
+    assert doc["display_name"] == "Exec-Summary 2017.pdf"
+    assert doc["filename"] == stored  # untouched - delete locates the file by it

@@ -24,6 +24,16 @@ class Settings(BaseSettings):
     # entities for that chunk rather than a visible failure.
     ollama_request_timeout_seconds: float = 300.0
 
+    # Embeddings for retrieval come from Ollama too (FalkorDB stores and
+    # searches vectors but can't generate them). bge-m3 is multilingual, so
+    # non-English (e.g. Thai) questions still land near the right chunks.
+    ollama_embed_model: str = "bge-m3"
+    # Must match ollama_embed_model's output size (bge-m3: 1024). It's baked
+    # into the FalkorDB vector index when that's first created, so changing
+    # the model later means dropping the index and re-running embed-backfill.
+    embedding_dimension: int = 1024
+    retrieval_top_k: int = 8
+
 
 @lru_cache
 def get_settings() -> Settings:

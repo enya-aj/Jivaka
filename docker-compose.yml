@@ -38,7 +38,8 @@ services:
     environment:
       - OLLAMA_HOST=http://ollama:11434
       - OLLAMA_MODEL=${OLLAMA_MODEL:?set OLLAMA_MODEL in .env}
-    entrypoint: ["/bin/sh", "-c", "ollama pull \"$$OLLAMA_MODEL\""]
+      - OLLAMA_EMBED_MODEL=${OLLAMA_EMBED_MODEL:-bge-m3}
+    entrypoint: ["/bin/sh", "-c", "ollama pull \"$$OLLAMA_MODEL\" && ollama pull \"$$OLLAMA_EMBED_MODEL\""]
     restart: "no"
 
   backend:
@@ -63,6 +64,10 @@ services:
       - FALKOR_GRAPH_NAME=${FALKOR_GRAPH_NAME:-jivaka}
       - OLLAMA_HOST=${OLLAMA_HOST:-http://ollama:11434}
       - OLLAMA_MODEL=${OLLAMA_MODEL:?set OLLAMA_MODEL in .env}
+      - OLLAMA_REQUEST_TIMEOUT_SECONDS=${OLLAMA_REQUEST_TIMEOUT_SECONDS:-300}
+      - OLLAMA_EMBED_MODEL=${OLLAMA_EMBED_MODEL:-bge-m3}
+      - EMBEDDING_DIMENSION=${EMBEDDING_DIMENSION:-1024}
+      - RETRIEVAL_TOP_K=${RETRIEVAL_TOP_K:-8}
       - DEFINITION_SOURCE=${DEFINITION_SOURCE:-stub}
       - UPLOAD_DIR=/app/data/uploads
       - OCR_TEXT_DENSITY_THRESHOLD=${OCR_TEXT_DENSITY_THRESHOLD:-0.005}

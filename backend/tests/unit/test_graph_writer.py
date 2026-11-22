@@ -69,3 +69,49 @@ def test_write_definition_merges_on_normalized_term_not_id():
     _, params = graph.calls[0]
     assert params["normalized_term"] == "fever"
     assert "id" not in params
+
+
+def test_write_document_defaults_status_to_processing_without_overwriting_it():
+    graph = FakeGraph()
+    writer = GraphWriter(graph)
+    document = Document(filename="a.txt", doc_type="textbook", source_hash="abc123")
+
+    writer.write_document(document)
+
+    cypher, _ = graph.calls[0]
+    assert "coalesce(d.status, 'processing')" in cypher
+
+
+def test_mark_document_status_sends_expected_params():
+    graph = FakeGraph()
+    writer = GraphWriter(graph)
+
+    writer.mark_document_status("doc-1", "complete")
+
+    cypher, params = graph.calls[0]
+    assert "SET d.status = $status" in cypher
+    assert params == {"id": "doc-1", "status": "complete"}
+
+
+def test_delete_document_subgraph_never_mentions_definition_label():
+    """Definition nodes are shared/deduplicated across documents (merged on
+    normalized term + source, not doc_id) - the delete query must never be
+    able to touch them, even indirectly."""
+    graph = FakeGraph()
+    writer = GraphWriter(graph)
+
+    writer.delete_document_subgraph("doc-1")
+
+    cypher, params = graph.calls[0]
+    assert "Definition" not in cypher
+    assert "DETACH DELETE d, c, e" in cypher
+    assert params == {"doc_id": "doc-1"}
+
+
+def test_set_document_summary_sends_expected_params():
+    graph = FakeGraph()
+    GraphWriter(graph).set_document_summary("doc-1", "Covers kidney donation.")
+
+    cypher, params = graph.calls[0]
+    assert "SET d.summary = $summary" in cypher
+    assert params == {"id": "doc-1", "summary": "Covers kidney donation."}

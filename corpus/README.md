@@ -29,6 +29,21 @@ python3 -m venv .venv
 
 Safe to re-run: anything already downloaded and verified is skipped (re-hashed and compared, not blindly trusted).
 
+### Pause and resume
+
+```bash
+# Pause a running fetch: press Ctrl+C once (twice aborts immediately), or from another shell:
+.venv/bin/python fetch.py pause
+
+# Continue with the same filters the paused run was started with
+.venv/bin/python fetch.py resume
+
+# Running / paused / idle, manifest totals, and any partial downloads
+.venv/bin/python fetch.py status
+```
+
+Pausing stops after the current chunk and keeps the half-downloaded file (`*.part`, plus a `*.part.json` sidecar recording its URL and ETag/Last-Modified). On resume it is continued with an HTTP `Range` request, guarded by `If-Range` so a file that changed upstream is re-downloaded from zero instead of being spliced. Servers that ignore `Range` simply send the whole file again. The same applies to network errors mid-download: retries resume rather than start over. The manifest is saved after every entry, so even a hard kill loses at most the file in flight.
+
 ## What you get
 
 - **`archive/`** (gitignored) — the actual downloaded files, organized `license_class/category/source-name/raw/`. Never enters git.

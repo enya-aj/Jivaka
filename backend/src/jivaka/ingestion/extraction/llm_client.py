@@ -18,24 +18,32 @@ class OllamaClient:
         self._client = httpx.Client(base_url=self.host, timeout=settings.ollama_request_timeout_seconds)
 
     def generate_json(self, prompt: str) -> dict:
-        response = self._post_generate(prompt)
-        if response.status_code == 404:
-            self._pull_model()
-            response = self._post_generate(prompt)
-        response.raise_for_status()
-        data = response.json()
-        return json.loads(data["response"])
-
-    def _post_generate(self, prompt: str) -> httpx.Response:
-        return self._client.post(
+        response = self._post_pulling_if_missing(
             "/api/generate",
-            json={
+            {
                 "model": self.model,
                 "prompt": prompt,
                 "format": "json",
                 "stream": False,
             },
         )
+        data = response.json()
+        return json.loads(data["response"])
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        """One vector per input text, in order. Ollama's /api/embed returns
+        L2-normalized vectors, which is what the cosine vector index expects."""
+        response = self._post_pulling_if_missing("/api/embed", {"model": self.model, "input": texts})
+        return response.json()["embeddings"]
+
+    def _post_pulling_if_missing(self, path: str, payload: dict) -> httpx.Response:
+        # Ollama answers 404 when the model isn't pulled yet on this host.
+        response = self._client.post(path, json=payload)
+        if response.status_code == 404:
+            self._pull_model()
+            response = self._client.post(path, json=payload)
+        response.raise_for_status()
+        return response
 
     def _pull_model(self) -> None:
         response = self._client.post(

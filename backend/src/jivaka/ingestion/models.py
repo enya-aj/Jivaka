@@ -79,4 +79,7 @@ class IngestionResult(BaseModel):
     definitions_matched: int
     definitions_missing: int
     ocr_pages_used: int
+    # Less than chunk_count means some chunks aren't searchable yet - run
+    # `jivaka embed-backfill` to fill them in (see pipeline.py).
+    chunks_embedded: int = 0
     elapsed_seconds: float
