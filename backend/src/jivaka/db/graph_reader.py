@@ -1,6 +1,15 @@
+import json
 from typing import Optional
 
 from falkordb import Graph
+
+from jivaka.ingestion.text_utils import display_filename
+
+
+def _chunk_props(node) -> dict:
+    """A chunk's properties without its embedding: 1024 numbers per chunk
+    the page has no use for."""
+    return {k: v for k, v in node.properties.items() if k != "embedding"}
 
 
 def list_documents(graph: Graph, limit: int = 50) -> list[dict]:
@@ -10,7 +19,66 @@ def list_documents(graph: Graph, limit: int = 50) -> list[dict]:
         "MATCH (d:Document) RETURN d ORDER BY d.ingested_at DESC LIMIT $limit",
         params={"limit": limit},
     )
+    return [_public(row[0].properties) for row in result.result_set]
+
+
+# Fallback uploader for documents ingested before sign-in existed.
+LEGACY_UPLOADER = "admin"
+
+
+def _public(props: dict) -> dict:
+    """Document properties for the API: without the bulky similarity
+    signature, and with the uploader filled in for older documents."""
+    props = {k: v for k, v in props.items() if k != "content_signature"}
+    props["display_name"] = display_filename(props.get("filename", ""))
+    if isinstance(props.get("summary"), str) and props["summary"].lstrip().startswith("{"):
+        # Transcript summaries (SOAP note) are stored as JSON text; other
+        # documents' summaries are plain text.
+        try:
+            props["summary"] = json.loads(props["summary"])
+        except ValueError:
+            props["summary"] = None
+    if not props.get("ingested_by"):
+        props["ingested_by"] = LEGACY_UPLOADER
+        props["ingested_by_name"] = props.get("ingested_by_name") or "Admin"
+    return props
+
+
+def find_documents_by_content_hash(graph: Graph, content_hash: str, doc_type: str) -> list[dict]:
+    """Completed documents of this type whose extracted text is the same,
+    whatever their filename or file format."""
+    result = graph.query(
+        "MATCH (d:Document {content_hash: $content_hash, doc_type: $doc_type}) "
+        "WHERE d.ingestion_complete IS NULL OR d.ingestion_complete = true "
+        "RETURN d ORDER BY d.ingested_at",
+        params={"content_hash": content_hash, "doc_type": doc_type},
+    )
     return [row[0].properties for row in result.result_set]
+
+
+def get_document(graph: Graph, doc_id: str) -> Optional[dict]:
+    """Just the Document node's own properties - for callers (like delete)
+    that don't need the full subgraph dump get_document_graph builds."""
+    result = graph.query("MATCH (d:Document {id: $doc_id}) RETURN d", params={"doc_id": doc_id})
+    if not result.result_set:
+        return None
+    return result.result_set[0][0].properties
+
+
+def document_signatures(graph: Graph, doc_type: str) -> list[tuple[dict, list[int]]]:
+    """(document, signature) for every completed document of this type that
+    has one."""
+    result = graph.query(
+        "MATCH (d:Document {doc_type: $doc_type}) WHERE d.content_signature IS NOT NULL "
+        "AND (d.ingestion_complete IS NULL OR d.ingestion_complete = true) "
+        "RETURN d",
+        params={"doc_type": doc_type},
+    )
+    out = []
+    for row in result.result_set:
+        props = row[0].properties
+        out.append((_public(props), list(props.get("content_signature") or [])))
+    return out
 
 
 def find_documents_by_hash(graph: Graph, source_hash: str, doc_type: str) -> list[dict]:
@@ -39,7 +107,7 @@ def get_document_graph(graph: Graph, doc_id: str, max_chunks: Optional[int] = No
     doc_result = graph.query("MATCH (d:Document {id: $doc_id}) RETURN d", params={"doc_id": doc_id})
     if not doc_result.result_set:
         return None
-    document = doc_result.result_set[0][0].properties
+    document = _public(doc_result.result_set[0][0].properties)
 
     if max_chunks is None:
         return _full_document_graph(graph, doc_id, document)
@@ -54,7 +122,7 @@ def get_document_graph(graph: Graph, doc_id: str, max_chunks: Optional[int] = No
         "MATCH (:Document {id: $doc_id})-[:HAS_CHUNK]->(c:Chunk) RETURN c ORDER BY c.order LIMIT $limit",
         params={"doc_id": doc_id, "limit": max_chunks},
     )
-    chunks_by_id = {row[0].properties["id"]: row[0].properties for row in chunks_result.result_set}
+    chunks_by_id = {row[0].properties["id"]: _chunk_props(row[0]) for row in chunks_result.result_set}
     chunk_ids = list(chunks_by_id)
 
     entities_result = graph.query(
@@ -94,7 +162,7 @@ def _full_document_graph(graph: Graph, doc_id: str, document: dict) -> dict:
         "MATCH (:Document {id: $doc_id})-[:HAS_CHUNK]->(c:Chunk) RETURN c ORDER BY c.order",
         params={"doc_id": doc_id},
     )
-    chunks_by_id = {row[0].properties["id"]: row[0].properties for row in chunks_result.result_set}
+    chunks_by_id = {row[0].properties["id"]: _chunk_props(row[0]) for row in chunks_result.result_set}
 
     entities_result = graph.query(
         "MATCH (c:Chunk {doc_id: $doc_id})-[:MENTIONS]->(e:Entity) RETURN c.id, e",

@@ -34,7 +34,7 @@ def test_ingest_job_reports_document_and_progress(monkeypatch, tmp_path):
     monkeypatch.setattr(routes, "get_graph", lambda: None)
     seen = {}
 
-    def fake_ingest(path, doc_type, graph, on_progress, on_document):
+    def fake_ingest(path, doc_type, graph, on_progress, on_document, **kwargs):
         result = _result(path.name)
         on_document(result.document.id)
         seen["after_document"] = get_job(job_ids[0]).to_dict()
@@ -73,7 +73,7 @@ def test_cancel_stops_a_running_ingest(monkeypatch, tmp_path):
     started = threading.Event()
     release = threading.Event()
 
-    def fake_ingest(path, doc_type, graph, on_progress, on_document):
+    def fake_ingest(path, doc_type, graph, on_progress, on_document, **kwargs):
         on_document("doc-1")
         started.set()
         release.wait(5)
@@ -142,7 +142,7 @@ class _FakeDeleteGraph:
 
     def query(self, cypher, params=None):
         self.queries.append(cypher)
-        rows = [] if self.filename is None else [[self.filename]]
+        rows = [] if self.filename is None else [[self.filename, None]]
         return type("R", (), {"result_set": rows if "RETURN d.filename" in cypher else []})()
 
 
@@ -213,3 +213,161 @@ def test_models_endpoint_reports_each_doc_type(monkeypatch):
     assert body["ingest"]["textbook"] == {"provider": "openrouter", "model": "vendor/free-model:free"}
     assert body["ingest"]["patient_record"] == {"provider": "ollama", "model": "llama3"}
     assert body["chat"] == {"provider": "ollama", "model": "llama3"}
+
+
+def _as(user):
+    from jivaka.auth import deps
+
+    app.dependency_overrides[deps.current_user] = lambda: user
+
+
+def test_near_duplicate_waits_then_ingests_on_confirm(monkeypatch, tmp_path):
+    from jivaka.auth.store import User
+    from jivaka.ingestion.pipeline import NearDuplicateFound
+
+    monkeypatch.setattr(routes, "get_settings", lambda: type("S", (), {"upload_dir": str(tmp_path)})())
+    monkeypatch.setattr(routes, "get_graph", lambda: None)
+    calls = []
+
+    def fake_ingest(path, doc_type, graph, on_progress, on_document, uploaded_by, allow_near_duplicate, **_):
+        calls.append((uploaded_by, allow_near_duplicate))
+        if not allow_near_duplicate:
+            raise NearDuplicateFound([{"id": "old", "filename": "book.pdf", "similarity": 0.95}])
+        return _result(path.name)
+
+    monkeypatch.setattr(routes, "ingest_document", fake_ingest)
+    doctor = User(email="doc@gmail.com", name="Dr Doc", role="doctor")
+    other = User(email="other@gmail.com", name="Other", role="doctor")
+    client = TestClient(app)
+    try:
+        _as(doctor)
+        job_id = _upload(client, "book-2nd-edition.txt")
+        job = client.get(f"/jobs/{job_id}").json()
+        assert job["status"] == "needs_confirmation"
+        assert job["similar"][0]["id"] == "old"
+        assert job["uploaded_by"] == "doc@gmail.com"
+        assert len(list(tmp_path.iterdir())) == 1  # upload kept while waiting
+
+        _as(other)
+        assert client.post(f"/jobs/{job_id}/confirm").status_code == 403
+
+        _as(doctor)
+        assert client.post(f"/jobs/{job_id}/confirm").status_code == 200
+        assert client.get(f"/jobs/{job_id}").json()["status"] == "succeeded"
+        assert calls == [(("doc@gmail.com", "Dr Doc"), False), (("doc@gmail.com", "Dr Doc"), True)]
+        assert client.post(f"/jobs/{job_id}/confirm").status_code == 409
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_cancelling_a_held_upload_deletes_it(monkeypatch, tmp_path):
+    upload = tmp_path / "held.txt"
+    upload.write_text("x")
+    job = routes.job_registry.create_job(filename="held.txt", doc_type="textbook", path=str(upload))
+    routes.job_registry.update_job(job.id, status=routes.job_registry.JobStatus.needs_confirmation)
+
+    assert TestClient(app).post(f"/jobs/{job.id}/cancel").json()["status"] == "cancelled"
+    assert not upload.exists()
+
+
+def test_doctors_delete_only_their_own_documents(monkeypatch, tmp_path):
+    from jivaka.auth.store import User
+
+    _upload_dir(monkeypatch, tmp_path)
+
+    class OwnedGraph(_FakeDeleteGraph):
+        def __init__(self, owner):
+            super().__init__("abc_doc.pdf")
+            self.owner = owner
+
+        def query(self, cypher, params=None):
+            self.queries.append(cypher)
+            rows = [[self.filename, self.owner]] if "RETURN d.filename" in cypher else []
+            return type("R", (), {"result_set": rows})()
+
+    client = TestClient(app)
+    try:
+        _as(User(email="doc@gmail.com", name="", role="doctor"))
+        monkeypatch.setattr(routes, "get_graph", lambda: OwnedGraph("other@gmail.com"))
+        assert client.delete("/documents/doc-1").status_code == 403
+        # Documents from before sign-in belong to the admin.
+        monkeypatch.setattr(routes, "get_graph", lambda: OwnedGraph(None))
+        assert client.delete("/documents/doc-1").status_code == 403
+        monkeypatch.setattr(routes, "get_graph", lambda: OwnedGraph("doc@gmail.com"))
+        assert client.delete("/documents/doc-1").status_code == 200
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_pause_parks_the_ingest_until_resumed(monkeypatch, tmp_path):
+    monkeypatch.setattr(routes, "get_graph", lambda: None)
+    started = threading.Event()
+    release = threading.Event()
+    passed_boundary = threading.Event()
+
+    def fake_ingest(path, doc_type, graph, on_progress, on_document, on_chunk_event, **_):
+        on_document("doc-1")
+        on_chunk_event("chunk_count", 0, 3)
+        on_chunk_event("extracting", 0, 0)
+        started.set()
+        release.wait(5)
+        on_chunk_event("done", 0, 0)
+        on_progress(1, 3)  # chunk boundary: blocks here while paused
+        passed_boundary.set()
+        return _result(path.name)
+
+    monkeypatch.setattr(routes, "ingest_document", fake_ingest)
+    client = TestClient(app)
+    job = routes.job_registry.create_job(filename="book.txt", doc_type="textbook")
+    upload = tmp_path / "upload.txt"
+    upload.write_text("x")
+
+    worker = threading.Thread(target=routes._run_ingest_job, args=(job.id, upload, "textbook"))
+    worker.start()
+    assert started.wait(5)
+    running = client.get(f"/jobs/{job.id}").json()
+    assert running["chunk_window"][0] == {"index": 0, "state": "in_progress", "stage": "extracting entities"}
+
+    assert client.post(f"/jobs/{job.id}/pause").json()["pause_requested"] is True
+    release.set()
+    for _ in range(50):
+        if client.get(f"/jobs/{job.id}").json()["status"] == "paused":
+            break
+        threading.Event().wait(0.1)
+    paused = client.get(f"/jobs/{job.id}").json()
+    assert paused["status"] == "paused"
+    assert paused["chunks_done"] == 1
+    assert not passed_boundary.is_set()
+
+    client.post(f"/jobs/{job.id}/resume")
+    worker.join(5)
+    assert passed_boundary.is_set()
+    assert client.get(f"/jobs/{job.id}").json()["status"] == "succeeded"
+
+
+def test_cancel_ends_a_paused_ingest(monkeypatch, tmp_path):
+    monkeypatch.setattr(routes, "get_graph", lambda: None)
+    paused_now = threading.Event()
+
+    def fake_ingest(path, doc_type, graph, on_progress, on_document, **_):
+        routes.job_registry.request_pause(job.id)
+        paused_now.set()
+        on_document("doc-1")  # parks, then raises IngestionCancelled
+        raise AssertionError("should have been cancelled")
+
+    monkeypatch.setattr(routes, "ingest_document", fake_ingest)
+    client = TestClient(app)
+    job = routes.job_registry.create_job(filename="book.txt", doc_type="textbook")
+    upload = tmp_path / "upload.txt"
+    upload.write_text("x")
+
+    worker = threading.Thread(target=routes._run_ingest_job, args=(job.id, upload, "textbook"))
+    worker.start()
+    assert paused_now.wait(5)
+    for _ in range(50):
+        if client.get(f"/jobs/{job.id}").json()["status"] == "paused":
+            break
+        threading.Event().wait(0.1)
+    client.post(f"/jobs/{job.id}/cancel")
+    worker.join(5)
+    assert client.get(f"/jobs/{job.id}").json()["status"] == "cancelled"

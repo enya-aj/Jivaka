@@ -4,6 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Jivaka — Ingestion</title>
+<script src="/auth.js"></script>
 <style>
   :root {
     color-scheme: light dark;
@@ -115,7 +116,17 @@
   .badge.done { color: var(--success); }
   .badge.failed { color: var(--danger); }
   .badge.cancelled, .badge.queued { color: var(--muted); }
-  .badge.interrupted { color: var(--warning); }
+  .badge.interrupted, .badge.needs_confirmation { color: var(--warning); }
+  .soap { border: 1px solid var(--border); border-radius: 8px; padding: 0.9rem 1rem; margin-bottom: 1rem; }
+  .soap h3 { margin: 0 0 0.5rem; font-size: 1rem; }
+  .soap dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.4rem 1rem; margin: 0; }
+  .soap dt { font-weight: 600; }
+  .soap dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .soap .plain { margin: 0.75rem 0 0; white-space: pre-wrap; }
+  .soap .soap-meta button.link { color: var(--accent); }
+  .soap .soap-meta { color: var(--muted); font-size: 0.8rem; margin-top: 0.6rem; display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: center; }
+  .doc-list .similar { display: block; font-size: 0.8rem; color: var(--muted); margin-top: 0.2rem; }
+  .doc-list .by { color: var(--muted); }
   .badge .spinner { width: 10px; height: 10px; border-width: 2px; }
   button.link {
     background: none; color: var(--danger); padding: 0; font-size: 0.8rem;
@@ -176,6 +187,29 @@
     box-shadow: inset 3px 0 0 var(--accent);
   }
   .viewer-panel { min-height: 320px; }
+  .badge.paused { color: var(--warning); }
+  button.link.plain { color: var(--accent); }
+  .job-progress {
+    margin-top: 0.9rem; padding: 0.75rem 0.9rem;
+    border: 1px solid var(--border); border-radius: 8px; background: var(--bg);
+  }
+  .job-progress .head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; font-size: 0.88rem; }
+  .job-progress .head .label { display: flex; align-items: center; gap: 0.5rem; min-width: 0; }
+  .job-progress .controls { display: flex; gap: 0.4rem; }
+  .job-progress .controls button { padding: 0.3rem 0.75rem; font-size: 0.82rem; }
+  .job-progress .controls button.secondary { background: transparent; border: 1px solid var(--border); color: var(--fg); }
+  .progress-bar { height: 6px; border-radius: 999px; background: var(--border); margin: 0.6rem 0 0.4rem; overflow: hidden; }
+  .progress-bar > span { display: block; height: 100%; background: var(--accent); }
+  .checklist { font-size: 0.84rem; margin-top: 0.3rem; }
+  .checklist-row { display: flex; align-items: baseline; gap: 0.5rem; padding: 0.1rem 0; }
+  .checklist-row .marker { width: 1.1rem; flex-shrink: 0; text-align: center; }
+  .checklist-row.done .marker { color: var(--success); }
+  .checklist-row.in_progress .marker { color: var(--accent); }
+  .checklist-row.pending { color: var(--muted); }
+  .checklist-row .stage { color: var(--muted); font-size: 0.78rem; }
+  .checklist-gap { color: var(--muted); font-size: 0.78rem; padding-left: 1.6rem; }
+  .doc-summary { margin: 0.75rem 0 0; font-size: 0.9rem; line-height: 1.55; }
+  .doc-summary.muted { color: var(--muted); font-style: italic; }
   .viewer-title { min-width: 0; overflow-wrap: anywhere; }
   .viewer-empty { color: var(--muted); font-size: 0.9rem; margin: 1rem 0 0; }
   .viewer-panel .tree { max-height: 70vh; overflow-y: auto; padding-right: 0.25rem; }
@@ -191,7 +225,10 @@
 </head>
 <body>
 <div class="wrap">
-  <h1>Jivaka</h1>
+  <div style="display: flex; align-items: baseline; gap: 1rem; flex-wrap: wrap;">
+    <h1 style="margin-right: auto;">Jivaka</h1>
+    <div id="userbar"></div>
+  </div>
   <p class="subtitle">Upload a document to build its portion of the trinity knowledge graph. · <a href="/chat" style="color: var(--accent);">Ask questions in chat</a></p>
 
   <div class="model-bar" id="model-bar" role="status" aria-live="polite">Loading models…</div>
@@ -206,6 +243,7 @@
       <select id="doc_type" name="doc_type">
         <option value="patient_record">patient_record</option>
         <option value="textbook">textbook</option>
+        <option value="patient_transcript">patient conversation transcript</option>
       </select>
       <p class="model-note" id="model-note"></p>
 
@@ -223,8 +261,11 @@
           <button type="button" id="view-graph-btn">Graph</button>
         </div>
       </div>
+      <div class="job-progress" id="job-progress" style="display:none;"></div>
       <p class="viewer-empty" id="viewer-empty">Pick a document from the list to see its chunks, entities and graph here.</p>
       <div id="viewer-content" style="display:none;">
+        <p class="doc-summary" id="doc-summary"></p>
+        <div id="soap-panel" class="soap" hidden></div>
         <table id="summary-table"></table>
         <p class="model-note" id="truncated-note" style="display:none;"></p>
         <div id="graph-tree" class="tree"></div>
@@ -274,6 +315,39 @@ function formatTime(value) {
   return new Date(value).toLocaleString();
 }
 
+// The signed-in user (from /me), for showing only the buttons they may use.
+let me = null;
+window.jivakaUser.then((user) => { me = user; lastListSignature = ""; loadRecentDocuments(); });
+
+function uploaderLabel(email, name) {
+  if (!email) return "";
+  if (me && email === me.email) return "you";
+  return name || email;
+}
+
+function mayManage(ownerEmail) {
+  if (!me) return false;
+  return me.role === "admin" || (ownerEmail && ownerEmail === me.email);
+}
+
+async function confirmJob(job) {
+  const res = await fetch(`${API}/jobs/${job.id}/confirm`, { method: "POST" });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    setStatusText("error", body.detail || `Could not continue ${displayName(job.filename)}.`);
+  } else {
+    myJobs.add(job.id);
+    setStatusText("", `Ingesting ${displayName(job.filename)} anyway…`);
+  }
+  loadRecentDocuments();
+}
+
+function similarText(match) {
+  const pct = Math.round(match.similarity * 100);
+  const who = uploaderLabel(match.ingested_by, match.ingested_by_name) || "admin";
+  return `${pct}% the same as ${displayName(match.filename)}, uploaded by ${who} on ${formatTime(match.ingested_at)}`;
+}
+
 // Jobs submitted from this tab, so their result can be shown when they finish.
 const myJobs = new Set();
 let lastListSignature = "";
@@ -285,33 +359,137 @@ async function cancelJob(job) {
   loadRecentDocuments();
 }
 
+async function jobAction(job, action) {
+  await fetch(`${API}/jobs/${job.id}/${action}`, { method: "POST" });
+  loadRecentDocuments();
+}
+
+function isActive(job) {
+  return job.status === "queued" || job.status === "running" || job.status === "paused";
+}
+
+// Pause / Resume / Cancel for an active job, as buttons styled by `cls`.
+function jobControls(job, cls) {
+  const buttons = [];
+  if (!isActive(job) || job.cancel_requested) return buttons;
+  const add = (text, onClick, extra = "") => {
+    const btn = el("button", { class: `${cls} ${extra}`.trim(), type: "button", text });
+    btn.addEventListener("click", (evt) => {
+      evt.stopPropagation();
+      onClick();
+    });
+    buttons.push(btn);
+  };
+  if (job.status === "paused") add("Resume", () => jobAction(job, "resume"), cls === "link" ? "plain" : "");
+  else if (job.pause_requested) add("Resume", () => jobAction(job, "resume"), cls === "link" ? "plain" : "");
+  else add("Pause", () => jobAction(job, "pause"), cls === "link" ? "plain" : "secondary");
+  add("Cancel", () => cancelJob(job), cls === "link" ? "" : "secondary");
+  return buttons;
+}
+
+function formatEta(seconds) {
+  if (seconds === null || seconds === undefined) return "";
+  const total = Math.round(seconds);
+  if (total < 60) return "under a minute left";
+  const h = Math.floor(total / 3600);
+  const m = Math.round((total % 3600) / 60);
+  return h > 0 ? `about ${h}h ${m}m left` : `about ${m} min left`;
+}
+
+const STATE_MARKER = { done: "✓", in_progress: "⏳", pending: "○" };
+
+// The progress card at the top of the viewer while the open document is
+// still being ingested.
+function renderJobProgress(job) {
+  const box = document.getElementById("job-progress");
+  if (!job) {
+    box.style.display = "none";
+    box.innerHTML = "";
+    return;
+  }
+  box.innerHTML = "";
+  box.style.display = "block";
+  let label;
+  if (job.cancel_requested) label = "Cancelling…";
+  else if (job.status === "paused") label = "Paused. Resume to carry on from the next chunk.";
+  else if (job.pause_requested) label = "Pausing: finishing the chunks already started…";
+  else if (job.status === "queued") label = "Waiting to start…";
+  else label = `Ingesting${job.progress ? ` · ${job.progress}` : ""}`;
+  const eta = job.status === "running" && !job.pause_requested ? formatEta(job.eta_seconds) : "";
+  const labelBox = el("span", { class: "label" });
+  if (job.status === "running" || job.status === "queued") labelBox.appendChild(el("span", { class: "spinner" }));
+  labelBox.appendChild(el("span", { text: eta ? `${label} (${eta})` : label }));
+  const controls = el("span", { class: "controls" }, jobControls(job, ""));
+  box.appendChild(el("div", { class: "head" }, [labelBox, controls]));
+
+  if (!job.total_chunks) return;
+  const pct = Math.round((100 * job.chunks_done) / job.total_chunks);
+  box.appendChild(el("div", { class: "progress-bar" }, [el("span", { style: `width:${pct}%` })]));
+  box.appendChild(
+    el("div", {
+      class: "checklist-gap",
+      text: `${job.chunks_done.toLocaleString()} of ${job.total_chunks.toLocaleString()} chunks done (${pct}%)`,
+    })
+  );
+  const list = el("div", { class: "checklist" });
+  let previous = null;
+  for (const row of job.chunk_window || []) {
+    if (previous !== null && row.index > previous + 1) {
+      list.appendChild(el("div", { class: "checklist-gap", text: "⋮" }));
+    }
+    previous = row.index;
+    const line = el("div", { class: `checklist-row ${row.state}` }, [
+      el("span", { class: "marker", text: STATE_MARKER[row.state] || "?" }),
+      el("span", { text: `Chunk ${(row.index + 1).toLocaleString()}` }),
+    ]);
+    if (row.state === "in_progress" && row.stage) line.appendChild(el("span", { class: "stage", text: row.stage }));
+    list.appendChild(line);
+  }
+  box.appendChild(list);
+}
+
 function jobRow(job) {
   let status = job.status;
-  let text = job.status;
+  let text = job.status === "needs_confirmation" ? "very similar document exists" : job.status;
   if (job.status === "running" || job.status === "queued") {
     if (job.cancel_requested) text = "cancelling…";
+    else if (job.pause_requested) text = "pausing…";
     else if (job.progress) text = `${job.status} · ${job.progress}`;
   }
   const name = el("span", { class: "name", text: displayName(job.filename) });
   if (job.status === "failed" && job.error) {
     name.appendChild(el("span", { class: "detail", text: job.error }));
   }
+  if (job.status === "needs_confirmation") {
+    for (const match of job.similar || []) {
+      name.appendChild(el("span", { class: "similar", text: similarText(match) }));
+    }
+  }
+  const by = uploaderLabel(job.uploaded_by, job.uploaded_by_name);
   const meta = el("span", { class: "meta" }, [
     badge(status, text),
     ...(job.model && (job.status === "running" || job.status === "queued")
       ? [providerTag(job.model.provider, job.model.model)]
       : []),
-    el("span", { text: `${job.doc_type} · ${formatTime(job.created_at * 1000)}` }),
+    el("span", { text: `${job.doc_type} · ${formatTime(job.created_at * 1000)}${by ? ` · by ${by}` : ""}` }),
   ]);
-  if ((job.status === "running" || job.status === "queued") && !job.cancel_requested) {
-    const btn = el("button", { class: "link", type: "button", text: "Cancel" });
-    btn.addEventListener("click", (evt) => {
+  const canManage = mayManage(job.uploaded_by);
+  if (job.status === "needs_confirmation" && canManage) {
+    const go = el("button", { class: "link", type: "button", text: "Ingest anyway" });
+    go.addEventListener("click", (evt) => {
       evt.stopPropagation();
-      cancelJob(job);
+      confirmJob(job);
     });
-    meta.appendChild(btn);
+    const stop = el("button", { class: "link", type: "button", text: "Cancel" });
+    stop.addEventListener("click", async (evt) => {
+      evt.stopPropagation();
+      await fetch(`${API}/jobs/${job.id}/cancel`, { method: "POST" });
+      loadRecentDocuments();
+    });
+    meta.append(go, stop);
   }
-  if (job.status === "cancelled" || job.status === "failed") {
+  if (canManage) for (const btn of jobControls(job, "link")) meta.appendChild(btn);
+  if ((job.status === "cancelled" || job.status === "failed") && canManage) {
     const btn = el("button", { class: "link", type: "button", text: "✕", title: "Remove from list" });
     btn.setAttribute("aria-label", "Remove from list");
     btn.addEventListener("click", (evt) => {
@@ -323,7 +501,7 @@ function jobRow(job) {
   const item = el("li", {}, [name, meta]);
   if (job.doc_id) {
     item.dataset.docId = job.doc_id;
-    item.addEventListener("click", () => showGraph(job.doc_id));
+    item.addEventListener("click", () => { followJobId = null; showGraph(job.doc_id); });
   }
   return item;
 }
@@ -361,41 +539,79 @@ function docRow(doc) {
     el("span", { class: "meta" }, [
       badge(status),
       el("span", { text: `${doc.doc_type} · ${formatTime(doc.ingested_at)}` }),
+      el("span", { class: "by", text: `by ${uploaderLabel(doc.ingested_by, doc.ingested_by_name) || "admin"}`, title: doc.ingested_by || "" }),
     ]),
   ]);
   if (status === "interrupted") {
     item.title = "Ingestion stopped before finishing (for example the server restarted). Upload the same file again to continue where it stopped, or delete it.";
   }
-  const btn = el("button", { class: "link", type: "button", text: "Delete" });
-  btn.addEventListener("click", (evt) => {
-    evt.stopPropagation();
-    deleteDocument(doc, status === "interrupted");
-  });
-  item.querySelector(".meta").appendChild(btn);
+  // Documents from before sign-in (ingested_by "admin") only admins delete.
+  if (mayManage(doc.ingested_by)) {
+    const btn = el("button", { class: "link", type: "button", text: "Delete" });
+    btn.addEventListener("click", (evt) => {
+      evt.stopPropagation();
+      deleteDocument(doc, status === "interrupted");
+    });
+    item.querySelector(".meta").appendChild(btn);
+  }
   item.dataset.docId = doc.id;
-  item.addEventListener("click", () => showGraph(doc.id));
+  item.addEventListener("click", () => { followJobId = null; showGraph(doc.id); });
   return item;
+}
+
+// While the open document is being ingested, keep its progress card up to
+// date, and reload its data once the ingest ends.
+async function refreshOpenDocumentProgress(jobs) {
+  if (followJobId && currentDocId === null) {
+    const followed = jobs.find((j) => j.id === followJobId);
+    if (followed && followed.doc_id && isActive(followed)) {
+      await showGraph(followed.doc_id);
+      return;
+    }
+  }
+  const job = currentDocId ? jobs.find((j) => j.doc_id === currentDocId && isActive(j)) : null;
+  if (job) {
+    progressJobId = job.id;
+    renderJobProgress(job);
+  } else if (progressJobId) {
+    const ended = jobs.find((j) => j.id === progressJobId);
+    progressJobId = null;
+    renderJobProgress(null);
+    if (currentDocId && ended && ended.status !== "cancelled") await showGraph(currentDocId);
+    else if (ended && ended.status === "cancelled") clearViewer();
+  }
 }
 
 async function handleFinishedJobs(jobs) {
   for (const job of jobs) {
-    if (!myJobs.has(job.id) || job.status === "queued" || job.status === "running") continue;
+    if (!myJobs.has(job.id) || isActive(job)) continue;
     myJobs.delete(job.id);
     const name = displayName(job.filename);
     if (job.status === "succeeded") {
+      const existing = job.result.document;
+      const firstBy = uploaderLabel(existing.ingested_by, existing.ingested_by_name) || "admin";
       setStatusText(
         "success",
         job.result.duplicate
-          ? `Already ingested: ${name} was uploaded before, so it's showing the existing document instead of adding a copy.`
+          ? job.result.duplicate_reason === "same_content"
+            ? `Not added: ${name} has the same text as ${displayName(existing.filename)}, uploaded by ${firstBy} on ${formatTime(existing.ingested_at)}. Showing that document instead.`
+            : `Already ingested: ${name} was uploaded before by ${firstBy} on ${formatTime(existing.ingested_at)}, so it's showing the existing document instead of adding a copy.`
           : job.result.resumed_chunks
             ? `Done: ${name}. Continued where the earlier run stopped (${job.result.resumed_chunks} of ${job.result.chunk_count} chunks were already done).`
             : `Done: ${name}.`
       );
-      await showGraph(job.result.document.id, job.result);
+      // Open it unless another document was picked meanwhile.
+      const docId = job.result.document.id;
+      if (currentDocId === null || currentDocId === docId || followJobId === job.id) await showGraph(docId, job.result);
     } else if (job.status === "failed") {
       setStatusText("error", `Failed: ${name}: ${job.error || "unknown error"}`);
     } else if (job.status === "cancelled") {
       setStatusText("", `Cancelled: ${name}.`);
+    } else if (job.status === "needs_confirmation") {
+      setStatusText(
+        "error",
+        `Wait: ${name} is very similar to a document already ingested. Check Recent documents, then choose Ingest anyway or Cancel.`
+      );
     }
   }
 }
@@ -408,6 +624,7 @@ async function loadRecentDocuments() {
   try {
     const [jobsRes, docsRes] = await Promise.all([fetch(`${API}/jobs`), fetch(`${API}/documents`)]);
     jobs = jobsRes.ok ? await jobsRes.json() : [];
+    lastJobs = jobs;
     docs = await docsRes.json();
   } catch (e) {
     list.innerHTML = "";
@@ -435,8 +652,9 @@ async function loadRecentDocuments() {
   }
 
   await handleFinishedJobs(jobs);
+  await refreshOpenDocumentProgress(jobs);
 
-  const active = jobs.some((j) => j.status === "queued" || j.status === "running");
+  const active = jobs.some(isActive);
   if (active || myJobs.size > 0) refreshTimer = setTimeout(loadRecentDocuments, 2000);
 }
 
@@ -539,7 +757,7 @@ function buildGraphData(dump) {
     kind: "document",
     label: truncate(displayName(dump.document.filename), 22),
     detail: `Document: ${displayName(dump.document.filename)}\nType: ${dump.document.doc_type}` +
-      (dump.document.summary ? `\n\n${dump.document.summary}` : ""),
+      (typeof dump.document.summary === "string" ? `\n\n${dump.document.summary}` : ""),
   });
 
   for (const entry of dump.chunks) {
@@ -898,6 +1116,11 @@ document.getElementById("view-graph-btn").addEventListener("click", () => setRes
 
 let currentDocId = null;
 let showRequest = 0;
+// The job whose progress card is showing, and the one just uploaded from
+// this tab (opened in the viewer as soon as its document exists).
+let progressJobId = null;
+let followJobId = null;
+let lastJobs = [];
 
 function markSelectedDocument() {
   for (const li of document.querySelectorAll("#doc-list li")) {
@@ -916,6 +1139,8 @@ function showViewerMessage(text, cls = "") {
 
 function clearViewer() {
   currentDocId = null;
+  progressJobId = null;
+  renderJobProgress(null);
   currentDump = null;
   document.getElementById("viewer-title").textContent = "Document data";
   showViewerMessage("Pick a document from the list to see its chunks, entities and graph here.");
@@ -924,7 +1149,16 @@ function clearViewer() {
 
 async function showGraph(docId, resultForSummary) {
   const request = ++showRequest;
+  if (docId !== currentDocId) {
+    progressJobId = null;
+    renderJobProgress(null);
+  }
   currentDocId = docId;
+  const activeJob = lastJobs.find((j) => j.doc_id === docId && isActive(j));
+  if (activeJob) {
+    progressJobId = activeJob.id;
+    renderJobProgress(activeJob);
+  }
   markSelectedDocument();
   document.getElementById("viewer-title").textContent = "Document data";
   showViewerMessage("Loading…");
@@ -952,6 +1186,7 @@ async function showGraph(docId, resultForSummary) {
   document.getElementById("viewer-empty").style.display = "none";
   document.getElementById("view-toggle").style.display = "flex";
   document.getElementById("viewer-content").style.display = "block";
+  renderDocSummary(dump.document);
   if (resultForSummary) renderSummary(resultForSummary);
   else document.getElementById("summary-table").innerHTML = "";
   const note = document.getElementById("truncated-note");
@@ -963,6 +1198,74 @@ async function showGraph(docId, resultForSummary) {
   }
   renderTree(dump);
   setResultView(resultView);
+  renderSoap(dump.document);
+}
+
+const SOAP_LABELS = {
+  en: { subjective: "Subjective", objective: "Objective", assessment: "Assessment", plan: "Plan", plain: "In plain words" },
+  th: { subjective: "Subjective (อาการที่ผู้ป่วยเล่า)", objective: "Objective (ผลตรวจ)", assessment: "Assessment (การประเมิน)", plan: "Plan (แผนการรักษา)", plain: "สรุปแบบเข้าใจง่าย" },
+};
+let soapTimer = null;
+
+async function renderSoap(doc) {
+  clearTimeout(soapTimer);
+  const panel = document.getElementById("soap-panel");
+  panel.textContent = "";
+  if (!doc || doc.doc_type !== "patient_transcript") {
+    panel.hidden = true;
+    return;
+  }
+  panel.hidden = false;
+  const res = await fetch(`${API}/documents/${doc.id}/summary`);
+  const info = res.ok ? await res.json() : { status: "failed", error: "Couldn't load the summary." };
+  panel.textContent = "";
+  panel.appendChild(el("h3", { text: "Conversation summary" }));
+  const meta = el("div", { class: "soap-meta" });
+  if (info.status === "running") {
+    panel.appendChild(el("p", { text: "Writing the summary with the local model… This page updates when it's ready." }));
+    soapTimer = setTimeout(() => renderSoap(doc), 4000);
+  } else if (info.summary) {
+    const labels = SOAP_LABELS[info.summary.language] || SOAP_LABELS.en;
+    const dl = el("dl");
+    for (const field of ["subjective", "objective", "assessment", "plan"]) {
+      dl.append(el("dt", { text: labels[field] }), el("dd", { text: info.summary[field] || "—" }));
+    }
+    panel.appendChild(dl);
+    if (info.summary.plain_summary) {
+      panel.appendChild(el("h3", { text: labels.plain, style: "margin-top: 0.9rem;" }));
+      panel.appendChild(el("p", { class: "plain", text: info.summary.plain_summary }));
+    }
+    meta.appendChild(el("span", { text: `Written by ${info.summary.model || "the local model"} on ${formatTime(info.summary.created_at * 1000)} from the de-identified transcript. Check it against the conversation before using it.` }));
+  } else if (info.status === "failed") {
+    panel.appendChild(el("p", { class: "error", text: `The summary failed: ${info.error || "unknown error"}` }));
+  } else {
+    panel.appendChild(el("p", { text: "No summary yet." }));
+  }
+  if (info.status !== "running" && me && me.can_ingest) {
+    const again = el("button", { class: "link", type: "button", text: info.summary ? "Write again" : "Write summary" });
+    again.addEventListener("click", async () => {
+      await fetch(`${API}/documents/${doc.id}/summary`, { method: "POST" });
+      renderSoap(doc);
+    });
+    meta.appendChild(again);
+  }
+  panel.appendChild(meta);
+}
+
+function renderDocSummary(doc) {
+  const box = document.getElementById("doc-summary");
+  // Transcripts have their own SOAP summary panel instead.
+  box.hidden = doc.doc_type === "patient_transcript";
+  if (typeof doc.summary === "string" && doc.summary) {
+    box.className = "doc-summary";
+    box.textContent = doc.summary;
+  } else if (doc.ingestion_complete === false) {
+    box.className = "doc-summary muted";
+    box.textContent = "A short summary will appear here when ingestion finishes.";
+  } else {
+    box.className = "doc-summary muted";
+    box.textContent = "No summary for this document (it was ingested before summaries were added).";
+  }
 }
 
 function setStatus(html) {
@@ -998,7 +1301,9 @@ document.getElementById("ingest-form").addEventListener("submit", async (evt) =>
     }
     const { job_id } = await res.json();
     myJobs.add(job_id);
-    setStatusText("", `Started ingesting ${fileInput.files[0].name}. Its progress shows in Recent documents below.`);
+    followJobId = job_id;
+    clearViewer();
+    setStatusText("", `Started ingesting ${fileInput.files[0].name}. Its progress shows below as soon as the file is read.`);
     fileInput.value = "";
     document.getElementById("submit-btn").disabled = false;
     loadRecentDocuments();
@@ -1034,6 +1339,9 @@ function renderModels() {
   bar.innerHTML = "";
   bar.appendChild(modelItem("Textbooks:", models.ingest.textbook, docType === "textbook"));
   bar.appendChild(modelItem("Patient records:", models.ingest.patient_record, docType === "patient_record"));
+  if (models.ingest.patient_transcript) {
+    bar.appendChild(modelItem("Transcripts:", models.ingest.patient_transcript, docType === "patient_transcript"));
+  }
   bar.appendChild(modelItem("Chat:", models.chat, false));
   const chosen = models.ingest[docType];
   note.textContent = chosen

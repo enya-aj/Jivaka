@@ -29,13 +29,18 @@ See [docs/user-manual.md](docs/user-manual.md) for detailed setup and usage inst
    docker compose exec backend jivaka graph-show <doc_id>
    ```
    or open the FalkorDB browser UI at [http://localhost:3000](http://localhost:3000) and run Cypher directly.
+5. Documents ingested before embeddings existed need their chunks embedded once, so chat's vector search can find them:
+   ```bash
+   docker compose exec backend jivaka embed-backfill
+   ```
 
 ## Architecture
 
 - **backend/** — Python (FastAPI + Typer) ingestion service. See [backend/src/jivaka](backend/src/jivaka) for the pipeline: intake → OCR fallback → chunking → entity extraction → definition linking → graph write. Ingestion runs as a background job (`POST /ingest` returns a `job_id` to poll via `GET /jobs/{job_id}`) rather than blocking, since a document can take minutes. `backend/src/jivaka/web/index.html` is the upload/status/graph-view page served at `GET /`.
-- **backend/src/jivaka/deid** — de-identification of patient records before chunking (rules + spaCy/PyThaiNLP NER, `[PERSON-1]`-style placeholders, `P-0001` pseudonyms). **retrieval/** matches question terms to entities and ranks chunks across the whole graph; **chat/** builds the cited prompt and streams the Ollama answer. `POST /chat` (Server-Sent Events) and `GET /chunks/{id}` back the chat page at `GET /chat` (`web/chat.html`). See [docs/user-manual.md](docs/user-manual.md#7-asking-questions-chat).
+- **backend/src/jivaka/deid** — de-identification of patient records before chunking (rules + spaCy/PyThaiNLP NER, `[PERSON-1]`-style placeholders, `P-0001` pseudonyms). **retrieval/** matches question terms to entities and ranks chunks across the whole graph; **chat/** builds the cited prompt and streams the Ollama answer. `POST /chat` (Server-Sent Events) and `GET /chunks/{id}` back the chat page at `GET /chat` (`web/chat.html`). See [docs/user-manual.md](docs/user-manual.md#8-asking-questions-chat).
 - **FalkorDB** — single shared graph; every node/edge carries a `doc_id` property, and `Definition` nodes are deduplicated/reused across documents.
-- **Ollama** — serves the local LLM used for entity/relation extraction. No default model is baked in; set `OLLAMA_MODEL` in `.env`.
+- **Ollama** — serves the local LLM used for entity/relation extraction (no default model is baked in; set `OLLAMA_MODEL` in `.env`) and the embedding model used for retrieval (`OLLAMA_EMBED_MODEL`, default `bge-m3`). FalkorDB stores and searches the vectors but doesn't generate them.
+- **Retrieval** — [backend/src/jivaka/retrieval](backend/src/jivaka/retrieval): embeds the question, runs FalkorDB vector search over `Chunk.embedding` alongside exact entity-name matching, fuses the two by rank, then expands each hit with its entities, their `Definition`s, and `RELATED_TO` edges.
 - **corpus/** — standalone data-acquisition tool (separate from the backend service) that downloads the medical source documents/vocabularies used to build the graph, into a license-segregated local archive. See [corpus/README.md](corpus/README.md). Populated from research in the `zoac-zeus-jivaka` git submodule.
 
 ## Project working rules
@@ -46,6 +51,6 @@ See [docs/user-manual.md](docs/user-manual.md) for detailed setup and usage inst
 
 ## Status
 
-Ingestion, de-identification, and a v1 chat page with entity-based retrieval and cited answers. Next: full-text and embedding search for questions that don't name a known entity.
+Ingestion, de-identification, and a v1 chat page with entity-based retrieval and cited answers. Chunks are also embedded (bge-m3), and chat merges vector search with entity matches, so questions in other words or in Thai still find passages.
 
-**Security:** the backend has no login. With chat, anyone who can reach port 8000 can read de-identified patient records in plain language (and the ingestion API still serves filenames and graphs). Before any deployment beyond a private test host: put a login in front of the whole backend, bind it to localhost behind a TLS reverse proxy, restrict patient documents per user, and log chat questions with the chunks they were shown.
+**Security:** every page and API call needs a Google sign-in by an invited user, with admin, doctor and student roles (students never see patient data), and chat history is kept for audits; see §13 of the [user manual](docs/user-manual.md). Serve it over HTTPS (the `https` compose profile) with `BACKEND_BIND_ADDRESS=127.0.0.1`, so the API isn't reachable over plain http. Patient documents are not yet restricted per doctor: every doctor can read every de-identified record.

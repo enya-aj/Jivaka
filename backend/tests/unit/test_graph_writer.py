@@ -89,3 +89,15 @@ def test_write_definition_merges_on_normalized_term_not_id():
     _, params = graph.calls[0]
     assert params["normalized_term"] == "fever"
     assert "id" not in params
+
+
+
+
+
+def test_set_document_summary_sends_expected_params():
+    graph = FakeGraph()
+    GraphWriter(graph).set_document_summary("doc-1", "Covers kidney donation.")
+
+    cypher, params = graph.calls[0]
+    assert "SET d.summary = $summary" in cypher
+    assert params == {"id": "doc-1", "summary": "Covers kidney donation."}

@@ -9,6 +9,7 @@ from rich.tree import Tree
 
 from jivaka.db.falkor_client import get_graph
 from jivaka.db.graph_reader import get_document_graph
+from jivaka.ingestion.embedding_backfill import backfill_chunk_embeddings
 from jivaka.ingestion.pipeline import ingest_document
 
 app = typer.Typer(help="Jivaka ingestion CLI")
@@ -22,12 +23,13 @@ class DocTypeArg(str, enum.Enum):
 
     patient_record = "patient_record"
     textbook = "textbook"
+    patient_transcript = "patient_transcript"
 
 
 @app.command()
 def ingest(
     path: Path = typer.Argument(..., exists=True, readable=True, help="Document to ingest"),
-    doc_type: DocTypeArg = typer.Option(..., "--doc-type", help="patient_record or textbook"),
+    doc_type: DocTypeArg = typer.Option(..., "--doc-type", help="patient_record, textbook or patient_transcript"),
     print_graph: bool = typer.Option(False, "--print-graph", help="Print the resulting graph"),
 ) -> None:
     """Ingest one document into the trinity graph."""
@@ -53,11 +55,30 @@ def ingest(
         table.add_row("repeated chunks (extraction reused)", str(result.reused_extractions))
     if result.failed_chunks:
         table.add_row("chunks whose extraction failed", str(result.failed_chunks))
+    table.add_row("chunks embedded", f"{result.chunks_embedded} / {result.chunk_count}")
     table.add_row("elapsed (s)", f"{result.elapsed_seconds:.2f}")
     console.print(table)
 
     if print_graph:
         _print_graph(result.document.id, graph)
+
+
+@app.command(name="embed-backfill")
+def embed_backfill(
+    doc_id: Optional[str] = typer.Option(None, "--doc-id", help="Only this document's chunks"),
+) -> None:
+    """Embed chunks that have no embedding yet (e.g. ingested before
+    retrieval existed), so they become reachable by vector search."""
+    graph = get_graph()
+
+    def on_batch(embedded: int, failed: int) -> None:
+        console.print(f"embedded {embedded}, failed {failed}")
+
+    embedded, failed = backfill_chunk_embeddings(graph, doc_id=doc_id, on_batch=on_batch)
+    colour = "red" if failed else "green"
+    console.print(f"[{colour}]Done: {embedded} chunks embedded, {failed} failed[/{colour}]")
+    if failed:
+        raise typer.Exit(code=1)
 
 
 @app.command(name="graph-show")
@@ -71,9 +92,10 @@ def graph_show(doc_id: str = typer.Argument(..., help="Document id")) -> None:
 def ask(question: str = typer.Argument(..., help="Question to answer from the graph")) -> None:
     """Answer one question from the graph, the same way the chat page does."""
     from jivaka.chat.service import ChatService
+    from jivaka.ingestion.embedder import OllamaEmbedder
     from jivaka.config import get_settings
 
-    service = ChatService(get_graph(), top_k=get_settings().retrieval_top_k)
+    service = ChatService(get_graph(), top_k=get_settings().retrieval_top_k, embedder=OllamaEmbedder())
     sources: list[dict] = []
     for event in service.answer([{"role": "user", "content": question}]):
         if event.type == "sources":
@@ -120,6 +142,50 @@ def deid_backfill() -> None:
     table.add_column("entities removed")
     for r in results:
         table.add_row(r.doc_id, r.pseudonym, str(r.chunks_updated), str(r.entities_removed))
+    console.print(table)
+
+
+@app.command()
+def summarize(doc_id: str = typer.Argument(..., help="Document id of a patient conversation transcript")) -> None:
+    """Write (or rewrite) a transcript's SOAP summary with the local Ollama model."""
+    from jivaka.transcripts.summary import summarize_document
+
+    summary = summarize_document(get_graph(), doc_id)
+    for field in ("subjective", "objective", "assessment", "plan", "plain_summary"):
+        console.print(f"[bold]{field}[/bold]: {summary.get(field, '')}")
+
+
+@app.command(name="fingerprint-backfill")
+def fingerprint_backfill() -> None:
+    """Fingerprint documents ingested before duplicate-content checks
+    existed, from their uploaded files, so new uploads are compared with
+    them too. Documents whose file is gone are listed and skipped."""
+    from jivaka.config import get_settings
+    from jivaka.db.schema import ensure_schema
+    from jivaka.ingestion.fingerprint import fingerprint
+    from jivaka.ingestion.graph_writer import GraphWriter
+    from jivaka.ingestion.intake import load_document
+    from jivaka.ingestion.pipeline import extract_text
+
+    settings = get_settings()
+    graph = get_graph()
+    ensure_schema(graph)
+    writer = GraphWriter(graph)
+    rows = graph.query(
+        "MATCH (d:Document) WHERE d.content_signature IS NULL RETURN d.id, d.filename"
+    ).result_set
+    table = Table(title="Fingerprints")
+    table.add_column("document")
+    table.add_column("result")
+    for doc_id, filename in rows:
+        path = Path(settings.upload_dir) / Path(filename or "").name
+        if not filename or not path.exists():
+            table.add_row(filename or doc_id, "[yellow]skipped: uploaded file not found[/yellow]")
+            continue
+        text, _ = extract_text(load_document(path), settings)
+        fp = fingerprint(text)
+        writer.set_fingerprint(doc_id, fp.content_hash, fp.signature)
+        table.add_row(filename, "done")
     console.print(table)
 
 

@@ -45,7 +45,8 @@ services:
     environment:
       - OLLAMA_HOST=http://ollama:11434
       - OLLAMA_MODEL=${OLLAMA_MODEL:?set OLLAMA_MODEL in .env}
-    entrypoint: ["/bin/sh", "-c", "ollama pull \"$$OLLAMA_MODEL\""]
+      - OLLAMA_EMBED_MODEL=${OLLAMA_EMBED_MODEL:-bge-m3}
+    entrypoint: ["/bin/sh", "-c", "ollama pull \"$$OLLAMA_MODEL\" && ollama pull \"$$OLLAMA_EMBED_MODEL\""]
     restart: "no"
 
   backend:
@@ -63,13 +64,20 @@ services:
       # Desktop for Mac/Windows already).
       - "host.docker.internal:host-gateway"
     ports:
-      - "${BACKEND_PORT:-8000}:8000"
+      # Set BACKEND_BIND_ADDRESS=127.0.0.1 once Caddy serves HTTPS in front
+      # (the "https" profile), so the API is only reachable through it.
+      - "${BACKEND_BIND_ADDRESS:-0.0.0.0}:${BACKEND_PORT:-8000}:8000"
     environment:
       - FALKOR_HOST=falkordb
       - FALKOR_PORT=6379
       - FALKOR_GRAPH_NAME=${FALKOR_GRAPH_NAME:-jivaka}
       - OLLAMA_HOST=${OLLAMA_HOST:-http://ollama:11434}
       - OLLAMA_MODEL=${OLLAMA_MODEL:?set OLLAMA_MODEL in .env}
+      - OLLAMA_REQUEST_TIMEOUT_SECONDS=${OLLAMA_REQUEST_TIMEOUT_SECONDS:-300}
+      - OLLAMA_EMBED_MODEL=${OLLAMA_EMBED_MODEL:-bge-m3}
+      - EMBEDDING_DIMENSION=${EMBEDDING_DIMENSION:-1024}
+      - INGEST_EMBED_CHUNKS=${INGEST_EMBED_CHUNKS:-true}
+      - INGEST_SUMMARIES=${INGEST_SUMMARIES:-true}
       - DEFINITION_SOURCE=${DEFINITION_SOURCE:-stub}
       - UPLOAD_DIR=/app/data/uploads
       - OCR_TEXT_DENSITY_THRESHOLD=${OCR_TEXT_DENSITY_THRESHOLD:-0.005}
@@ -86,12 +94,45 @@ services:
       - OPENROUTER_MAX_CONCURRENCY=${OPENROUTER_MAX_CONCURRENCY:-16}
       - OPENROUTER_DENY_DATA_COLLECTION=${OPENROUTER_DENY_DATA_COLLECTION:-true}
       - OPENROUTER_FOR_PATIENT_RECORDS=${OPENROUTER_FOR_PATIENT_RECORDS:-false}
+      - AUTH_ENABLED=${AUTH_ENABLED:-true}
+      - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-}
+      - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET:-}
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-http://localhost:8000}
+      - ADMIN_EMAILS=${ADMIN_EMAILS:-}
+      - APP_DB_PATH=/app/data/app/jivaka.db
+      - SESSION_DAYS=${SESSION_DAYS:-14}
+      - COOKIE_SECURE=${COOKIE_SECURE:-true}
     volumes:
       - ./data/uploads:/app/data/uploads
+      # Users, sign-in sessions and chat history (SQLite).
+      - ./data/app:/app/data/app
       - ./data/reference:/app/data/reference
       - easyocr_models:/root/.EasyOCR
 
+  # HTTPS in front of the backend, with a certificate from Let's Encrypt.
+  # Needed for Google sign-in, which refuses plain-http addresses other than
+  # localhost. Start it with COMPOSE_PROFILES=...,https and SITE_ADDRESS set
+  # to the public host name (e.g. 187-127-210-88.sslip.io). Ports 80 and 443
+  # must be reachable from the internet for the certificate to be issued.
+  caddy:
+    image: caddy:2.8
+    profiles: ["https"]
+    depends_on:
+      - backend
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - SITE_ADDRESS=${SITE_ADDRESS:?set SITE_ADDRESS in .env for the https profile}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+
 volumes:
+  caddy_data:
+  caddy_config:
   falkordb_data:
   ollama_models:
   easyocr_models:
