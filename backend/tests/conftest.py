@@ -6,6 +6,7 @@ import os
 os.environ.setdefault("OLLAMA_MODEL", "test-model")
 
 # Ingest tests must not call a real Ollama for chunk embeddings or document
-# summaries; tests of those pass a fake embedder/summarizer explicitly.
-os.environ.setdefault("INGEST_EMBED_CHUNKS", "false")
-os.environ.setdefault("INGEST_SUMMARIES", "false")
+# summaries, even where the environment turns them on (e.g. inside the
+# backend container); tests of those pass a fake embedder/summarizer.
+os.environ["INGEST_EMBED_CHUNKS"] = "false"
+os.environ["INGEST_SUMMARIES"] = "false"
