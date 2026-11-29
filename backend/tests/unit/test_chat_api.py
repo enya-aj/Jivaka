@@ -1,3 +1,5 @@
+import threading
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -23,9 +25,11 @@ class EchoService:
     """Answers with how many earlier messages it was given."""
 
     seen: list = []
+    scopes: list = []
 
-    def __init__(self, *args, include_patients=True, **kwargs):
+    def __init__(self, *args, include_patients=True, scope=None, **kwargs):
         self.include_patients = include_patients
+        EchoService.scopes.append(scope)
 
     def answer(self, messages):
         EchoService.seen.append((list(messages), self.include_patients))
@@ -40,6 +44,7 @@ def store(monkeypatch):
     set_store(store)
     monkeypatch.setattr(chat_routes, "get_graph", lambda: None)
     EchoService.seen = []
+    EchoService.scopes = []
     yield store
     set_store(None)
     app.dependency_overrides.clear()
@@ -157,3 +162,90 @@ def test_chat_page_is_served(store):
 
     assert response.status_code == 200
     assert "<title>Jivaka — Chat</title>" in response.text
+
+
+def test_chat_passes_the_document_scope(store, monkeypatch):
+    monkeypatch.setattr(chat_routes, "ChatService", EchoService)
+    _as(DOCTOR)
+    client = TestClient(app)
+
+    client.post("/chat", json={"question": "fever?", "doc_ids": ["doc-a", "doc-b"]})
+    client.post("/chat", json={"question": "cough?"})
+
+    assert EchoService.scopes == [["doc-a", "doc-b"], None]
+
+
+def test_stopped_answer_is_saved_with_a_mark(store):
+    history = ChatHistory(store)
+    conversation = history.create(DOCTOR.email, "fever?")
+
+    def events():
+        yield ChatEvent("sources", [])
+        yield ChatEvent("token", "Fever is ")
+        yield ChatEvent("token", "a raised")
+        yield ChatEvent("token", " temperature.")
+        yield ChatEvent("done", None)
+
+    stream = chat_routes._sse(events(), history, conversation, "fever?")
+    for _ in range(4):  # conversation, sources and two tokens
+        next(stream)
+    stream.close()  # what happens when the page presses Stop
+
+    messages = history.messages(conversation.id)
+    assert [m["role"] for m in messages] == ["user", "assistant"]
+    assert messages[1]["content"] == "Fever is a raised" + chat_routes.STOPPED_MARK
+
+
+def test_stop_before_any_answer_drops_a_new_conversation(store):
+    history = ChatHistory(store)
+    conversation = history.create(DOCTOR.email, "fever?")
+
+    def events():
+        yield ChatEvent("status", "searching")
+        yield ChatEvent("done", None)
+
+    stream = chat_routes._sse(events(), history, conversation, "fever?")
+    next(stream)
+    next(stream)
+    stream.close()
+
+    assert history.get(conversation.id) is None
+
+
+def test_stream_stops_the_answer_when_the_page_goes(store):
+    import asyncio
+
+    history = ChatHistory(store)
+    conversation = history.create(DOCTOR.email, "fever?")
+    produced = []
+
+    def events():
+        yield ChatEvent("sources", [])
+        for i in range(1000):
+            produced.append(i)
+            yield ChatEvent("token", f"t{i} ")
+
+    class Page:
+        def __init__(self):
+            self.checks = 0
+
+        async def is_disconnected(self):
+            self.checks += 1
+            return len(produced) >= 3
+
+    async def run():
+        got = []
+        async for frame in chat_routes._stream(Page(), chat_routes._sse(events(), history, conversation, "fever?"), 0.01):
+            got.append(frame)
+            await asyncio.sleep(0.05)  # a slow page, so the queue fills and gets polled
+        return got
+
+    asyncio.run(run())
+    for _ in range(50):
+        if history.messages(conversation.id):
+            break
+        threading.Event().wait(0.05)
+
+    messages = history.messages(conversation.id)
+    assert messages[-1]["content"].endswith(chat_routes.STOPPED_MARK)
+    assert len(produced) < 1000  # the answer was not run to the end

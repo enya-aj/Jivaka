@@ -73,6 +73,7 @@ def search(
     top_k: int = 6,
     include_patients: bool = True,
     question_vector: Optional[Sequence[float]] = None,
+    scope: Optional[Sequence[str]] = None,
 ) -> list[RetrievedChunk]:
     """Ranks chunks across the whole graph by how many of the question's
     entities they mention (directly, via a shared Definition, or one
@@ -82,7 +83,10 @@ def search(
     With question_vector (the question's embedding), chunks whose
     embeddings are nearest are ranked too, and the two rankings are merged
     by reciprocal rank fusion. That finds chunks that say the same thing in
-    other words, or in another language, which exact entity names miss."""
+    other words, or in another language, which exact entity names miss.
+
+    scope, when given, limits the search to those document ids (the chat
+    page's "search only these documents")."""
     doc_ids: Optional[list[str]] = None
     if pseudonyms and not include_patients:
         pseudonyms = ()
@@ -91,6 +95,11 @@ def search(
             "MATCH (d:Document) WHERE d.pseudonym IN $pseudonyms RETURN d.id", params={"pseudonyms": list(pseudonyms)}
         ).result_set
         doc_ids = [row[0] for row in rows]
+        if not doc_ids:
+            return []
+    if scope is not None:
+        allowed = set(scope)
+        doc_ids = [d for d in doc_ids if d in allowed] if doc_ids is not None else sorted(allowed)
         if not doc_ids:
             return []
 

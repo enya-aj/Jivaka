@@ -259,6 +259,10 @@ Open [http://localhost:8000/chat](http://localhost:8000/chat) (also linked from 
 
 To ask about one patient, put their pseudonym in the question, e.g. "What was P-0001 given for pneumonia?". Follow-up questions in the same conversation reuse the previous patient and terms.
 
+**Search only some documents:** under the question box, **Search in → Choose documents** lists the ingested documents (patients by pseudonym, never by filename). Tick the ones to search; every question then searches only those until you press **Search all again**. The choice lasts while the page is open.
+
+**Stop:** while an answer is being written, the Send button becomes **Stop**. Stopping ends the model's answer; what it had written so far is kept in the conversation, marked "[stopped]".
+
 Conversations are saved per user and listed in the sidebar (rename with ✎, delete with ✕). Admins can tick **Everyone's chats** to read anyone's conversations for audits; they can't add to or rename someone else's. Students' answers come from textbooks only, never patient records or transcripts.
 
 Chat and ingestion share one Ollama model, so while a document is ingesting, an answer waits for the model ("Writing answer…" stays up longer).
@@ -267,7 +271,7 @@ From the CLI, the same pipeline: `docker compose exec backend jivaka ask "How is
 
 The HTTP API behind the page:
 
-- `POST /chat` with `{"question": "...", "conversation_id": "..."}` (leave out `conversation_id` to start a new conversation) returns Server-Sent Events: `conversation` (its `id` and `title`), `status` (`searching`, `writing`), `sources` (the numbered chunks), `token` (answer text, many), `done`, or `error`. The question and answer are saved once the answer is complete; the server supplies the earlier messages.
+- `POST /chat` with `{"question": "...", "conversation_id": "...", "doc_ids": ["..."]}` (leave out `conversation_id` to start a new conversation, and `doc_ids` to search every document) returns Server-Sent Events: `conversation` (its `id` and `title`), `status` (`searching`, `writing`), `sources` (the numbered chunks), `token` (answer text, many), `done`, or `error`. The question and answer are saved once the answer is complete, or with what was written so far if the page closes the stream (Stop); the server supplies the earlier messages.
 - `GET /conversations` (admins: `?everyone=true`), `GET /conversations/{id}` (with its messages and sources), `PATCH /conversations/{id}` `{"title": "..."}`, `DELETE /conversations/{id}`.
 - `GET /chunks/{chunk_id}` returns one source chunk with its document label, entities and definitions.
 
