@@ -64,6 +64,7 @@ then `docker compose up -d backend` to restart it with the new settings.
 - The model must support JSON mode. Requests ask OpenRouter to route only to providers that honour it.
 - `OPENROUTER_MAX_CONCURRENCY` (default `16`) extractions run at once instead of `INGEST_MAX_CONCURRENCY`. Rate-limit (429) and server errors are retried with backoff; lower it if the logs show many retries.
 - `OPENROUTER_DENY_DATA_COLLECTION=true` (default) only uses providers that don't store or train on prompts.
+- If OpenRouter rejects the key, the account runs out of credits (402) or the model has no provider any more, the ingest stops with that reason instead of marking every remaining chunk as failed. Fix it and upload the same file again: finished chunks are kept and it carries on from there.
 - **Patient records still go to Ollama** unless `OPENROUTER_FOR_PATIENT_RECORDS=true`. They are de-identified before extraction, so the model only sees the de-identified text, but de-identification can miss identifiers, so sending them to a cloud API is an explicit opt-in.
 - Chat keeps using Ollama, so `OLLAMA_MODEL` is still required.
 - The ingest page shows which model each document type and chat use, in a bar under the title (also at `GET /models`), and tags each running ingest with its provider.

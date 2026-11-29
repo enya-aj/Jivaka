@@ -103,6 +103,12 @@ class OllamaClient:
         response.raise_for_status()
 
 
+class LLMUnavailableError(RuntimeError):
+    """The model can't serve any chunk right now (bad key, no credits,
+    model removed). Raised so the ingest stops instead of recording every
+    remaining chunk as failed; the partial document stays resumable."""
+
+
 class OpenRouterClient:
     """Calls an OpenRouter chat model (OpenAI-compatible API) for JSON
     extraction. Only generate_json is offered: chat stays on Ollama.
@@ -113,6 +119,13 @@ class OpenRouterClient:
     retry and failed-chunk handling."""
 
     _RETRYABLE = {408, 429, 500, 502, 503, 504}
+    # Errors that will hit every chunk alike. 403 is left out: OpenRouter
+    # uses it for moderation of a single prompt.
+    _FATAL = {
+        401: "the OpenRouter API key was rejected",
+        402: "the OpenRouter account is out of credits",
+        404: "OpenRouter has no provider for this model",
+    }
 
     def __init__(
         self,
@@ -163,6 +176,14 @@ class OpenRouterClient:
             if response.status_code in self._RETRYABLE and attempt < self.max_attempts - 1:
                 self._sleep(_retry_after(response) or min(60, 2**attempt))
                 continue
+            if response.status_code in self._FATAL or (
+                response.status_code == 400 and "no endpoints" in response.text.lower()
+            ):
+                reason = self._FATAL.get(response.status_code, "OpenRouter has no provider for this model")
+                raise LLMUnavailableError(
+                    f"Ingest stopped: {reason} ({self.model}, HTTP {response.status_code}: "
+                    f"{response.text[:300]}). Fix it, then upload the file again to resume."
+                )
             if response.is_error:
                 raise RuntimeError(f"OpenRouter error {response.status_code}: {response.text[:500]}")
             data = response.json()
@@ -181,16 +202,19 @@ def _retry_after(response: httpx.Response) -> Optional[float]:
 
 
 def _parse_json_reply(content: str) -> dict:
-    """Parses a model's JSON reply, tolerating a ```json fence or a little
-    text around the object, which some models add despite JSON mode."""
+    """Parses a model's JSON reply, tolerating a ```json fence or text
+    before or after the object, which some models add despite JSON mode."""
     text = content.strip()
     try:
         return json.loads(text)
     except json.JSONDecodeError:
-        start, end = text.find("{"), text.rfind("}")
-        if start == -1 or end <= start:
+        start = text.find("{")
+        if start == -1:
             raise
-        return json.loads(text[start : end + 1])
+        # raw_decode stops at the end of the first complete object, so text
+        # after it (even more braces) is ignored.
+        obj, _ = json.JSONDecoder().raw_decode(text[start:])
+        return obj
 
 
 def _uses_openrouter(doc_type: Optional[str]) -> bool:

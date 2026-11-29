@@ -4,7 +4,7 @@ from typing import Optional, Union, get_args
 
 from jivaka.config import get_settings
 from jivaka.ingestion.extraction.base import EntityExtractor
-from jivaka.ingestion.extraction.llm_client import OllamaClient, OpenRouterClient
+from jivaka.ingestion.extraction.llm_client import LLMUnavailableError, OllamaClient, OpenRouterClient
 from jivaka.ingestion.models import Chunk, ChunkExtraction, Entity, EntityRelation, EntityType
 from jivaka.ingestion.text_utils import normalize_term
 
@@ -46,6 +46,8 @@ class LLMEntityExtractor(EntityExtractor):
             try:
                 raw = self.client.generate_json(prompt)
                 break
+            except LLMUnavailableError:
+                raise  # every chunk would fail the same way: stop the ingest
             except Exception:
                 if attempt < self.retries:
                     logger.warning("LLM extraction failed for chunk %s, retrying", chunk.id, exc_info=True)

@@ -102,3 +102,45 @@ def test_build_extraction_client_keeps_patient_records_local_by_default(
     monkeypatch.setattr(settings, "openrouter_api_key", "k")
     monkeypatch.setattr(settings, "openrouter_model", "m")
     assert isinstance(build_extraction_client(doc_type), expected)
+
+
+@pytest.mark.parametrize("status, text", [
+    (402, '{"error": {"message": "Insufficient credits"}}'),
+    (404, '{"error": {"message": "No endpoints found for vendor/model"}}'),
+    (400, '{"error": {"message": "No endpoints found that can handle the requested parameters"}}'),
+])
+def test_errors_that_hit_every_chunk_raise_unavailable_without_retrying(status, text):
+    from jivaka.ingestion.extraction.llm_client import LLMUnavailableError
+
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(status, text=text)
+
+    with pytest.raises(LLMUnavailableError, match="upload the file again"):
+        client_with(handler).generate_json("p")
+    assert len(calls) == 1
+
+
+def test_extractor_stops_instead_of_failing_the_chunk_when_the_model_is_unavailable():
+    from jivaka.ingestion.extraction.llm_client import LLMUnavailableError
+    from jivaka.ingestion.extraction.llm_extractor import LLMEntityExtractor
+    from jivaka.ingestion.models import Chunk
+
+    class Gone:
+        calls = 0
+
+        def generate_json(self, prompt):
+            Gone.calls += 1
+            raise LLMUnavailableError("out of credits")
+
+    with pytest.raises(LLMUnavailableError):
+        LLMEntityExtractor(client=Gone(), retries=3).extract(
+            Chunk(doc_id="d", text="fever", order=0, source_type="textbook")
+        )
+    assert Gone.calls == 1
+
+
+def test_parse_json_reply_ignores_text_after_the_object():
+    assert _parse_json_reply('{"entities": []}\nNote: {see above}') == {"entities": []}
