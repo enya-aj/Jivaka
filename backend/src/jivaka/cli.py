@@ -9,6 +9,7 @@ from rich.tree import Tree
 
 from jivaka.db.falkor_client import get_graph
 from jivaka.db.graph_reader import get_document_graph
+from jivaka.ingestion.embedding_backfill import backfill_chunk_embeddings
 from jivaka.ingestion.pipeline import ingest_document
 
 app = typer.Typer(help="Jivaka ingestion CLI")
@@ -53,11 +54,30 @@ def ingest(
         table.add_row("repeated chunks (extraction reused)", str(result.reused_extractions))
     if result.failed_chunks:
         table.add_row("chunks whose extraction failed", str(result.failed_chunks))
+    table.add_row("chunks embedded", f"{result.chunks_embedded} / {result.chunk_count}")
     table.add_row("elapsed (s)", f"{result.elapsed_seconds:.2f}")
     console.print(table)
 
     if print_graph:
         _print_graph(result.document.id, graph)
+
+
+@app.command(name="embed-backfill")
+def embed_backfill(
+    doc_id: Optional[str] = typer.Option(None, "--doc-id", help="Only this document's chunks"),
+) -> None:
+    """Embed chunks that have no embedding yet (e.g. ingested before
+    retrieval existed), so they become reachable by vector search."""
+    graph = get_graph()
+
+    def on_batch(embedded: int, failed: int) -> None:
+        console.print(f"embedded {embedded}, failed {failed}")
+
+    embedded, failed = backfill_chunk_embeddings(graph, doc_id=doc_id, on_batch=on_batch)
+    colour = "red" if failed else "green"
+    console.print(f"[{colour}]Done: {embedded} chunks embedded, {failed} failed[/{colour}]")
+    if failed:
+        raise typer.Exit(code=1)
 
 
 @app.command(name="graph-show")
@@ -71,9 +91,10 @@ def graph_show(doc_id: str = typer.Argument(..., help="Document id")) -> None:
 def ask(question: str = typer.Argument(..., help="Question to answer from the graph")) -> None:
     """Answer one question from the graph, the same way the chat page does."""
     from jivaka.chat.service import ChatService
+    from jivaka.ingestion.embedder import OllamaEmbedder
     from jivaka.config import get_settings
 
-    service = ChatService(get_graph(), top_k=get_settings().retrieval_top_k)
+    service = ChatService(get_graph(), top_k=get_settings().retrieval_top_k, embedder=OllamaEmbedder())
     sources: list[dict] = []
     for event in service.answer([{"role": "user", "content": question}]):
         if event.type == "sources":

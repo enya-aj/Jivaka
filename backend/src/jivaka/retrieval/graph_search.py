@@ -1,3 +1,4 @@
+import logging
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -5,9 +6,17 @@ from typing import Optional, Sequence
 
 from falkordb import Graph
 
+from jivaka.db.schema import CHUNK_EMBEDDING_PROPERTY
+
+logger = logging.getLogger(__name__)
+
 # Weight of a chunk mentioning an entity one RELATED_TO hop away from one
 # named in the question, relative to a direct mention.
 RELATED_WEIGHT = 0.5
+
+# Reciprocal rank fusion constant for combining the entity and vector
+# rankings (the usual value from the RRF paper).
+RRF_K = 60
 
 # Patient chunks are only ever read once de-identified (see jivaka.deid).
 _READABLE = "(c.source_type <> 'patient_record' OR c.deidentified = true)"
@@ -51,12 +60,21 @@ class RetrievedChunk:
 
 
 def search(
-    graph: Graph, terms: Sequence[str], pseudonyms: Sequence[str] = (), top_k: int = 6
+    graph: Graph,
+    terms: Sequence[str],
+    pseudonyms: Sequence[str] = (),
+    top_k: int = 6,
+    question_vector: Optional[Sequence[float]] = None,
 ) -> list[RetrievedChunk]:
     """Ranks chunks across the whole graph by how many of the question's
     entities they mention (directly, via a shared Definition, or one
     RELATED_TO hop away). A patient pseudonym in the question narrows the
-    search to that patient's records."""
+    search to that patient's records.
+
+    With question_vector (the question's embedding), chunks whose
+    embeddings are nearest are ranked too, and the two rankings are merged
+    by reciprocal rank fusion. That finds chunks that say the same thing in
+    other words, or in another language, which exact entity names miss."""
     doc_ids: Optional[list[str]] = None
     if pseudonyms:
         rows = graph.query(
@@ -96,6 +114,11 @@ def search(
         ).result_set
         scores.update({row[0]: 0.0 for row in rows})
 
+    if question_vector is not None:
+        nearest = _vector_ranking(graph, question_vector, doc_ids, top_k)
+        if nearest:
+            scores = _fuse([sorted(scores, key=lambda cid: -scores[cid]), nearest])
+
     if not scores:
         return []
     chunks = {c.chunk_id: c for c in load_chunks(graph, list(scores))}
@@ -103,6 +126,36 @@ def search(
     for chunk in ranked:
         chunk.score = scores[chunk.chunk_id]
     return ranked
+
+
+def _vector_ranking(
+    graph: Graph, vector: Sequence[float], doc_ids: Optional[list[str]], top_k: int
+) -> list[str]:
+    """Chunk ids nearest to the question vector, best first, only readable
+    chunks (and only doc_ids when given). Empty when nothing has been
+    embedded yet or the vector index doesn't exist."""
+    # The filters apply after the nearest-neighbour search, so over-fetch.
+    candidates = top_k * (8 if doc_ids is not None else 4)
+    doc_filter = "AND c.doc_id IN $doc_ids " if doc_ids is not None else ""
+    try:
+        rows = graph.query(
+            f"CALL db.idx.vector.queryNodes('Chunk', '{CHUNK_EMBEDDING_PROPERTY}', $candidates, vecf32($vector)) "
+            f"YIELD node AS c, score WHERE {_READABLE} {doc_filter}"
+            "RETURN c.id ORDER BY score ASC",
+            params={"candidates": candidates, "vector": list(vector), "doc_ids": doc_ids or []},
+        ).result_set
+    except Exception:  # noqa: BLE001 - e.g. no vector index yet
+        logger.exception("Vector search failed; using entity matches only")
+        return []
+    return [row[0] for row in rows]
+
+
+def _fuse(rankings: Sequence[Sequence[str]]) -> dict[str, float]:
+    fused: dict[str, float] = defaultdict(float)
+    for ranking in rankings:
+        for rank, chunk_id in enumerate(ranking, start=1):
+            fused[chunk_id] += 1.0 / (RRF_K + rank)
+    return dict(fused)
 
 
 def _mention_counts(graph: Graph, names: set[str], doc_ids: Optional[list[str]]) -> list[tuple[str, int]]:

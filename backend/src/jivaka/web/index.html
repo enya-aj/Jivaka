@@ -176,6 +176,29 @@
     box-shadow: inset 3px 0 0 var(--accent);
   }
   .viewer-panel { min-height: 320px; }
+  .badge.paused { color: var(--warning); }
+  button.link.plain { color: var(--accent); }
+  .job-progress {
+    margin-top: 0.9rem; padding: 0.75rem 0.9rem;
+    border: 1px solid var(--border); border-radius: 8px; background: var(--bg);
+  }
+  .job-progress .head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; font-size: 0.88rem; }
+  .job-progress .head .label { display: flex; align-items: center; gap: 0.5rem; min-width: 0; }
+  .job-progress .controls { display: flex; gap: 0.4rem; }
+  .job-progress .controls button { padding: 0.3rem 0.75rem; font-size: 0.82rem; }
+  .job-progress .controls button.secondary { background: transparent; border: 1px solid var(--border); color: var(--fg); }
+  .progress-bar { height: 6px; border-radius: 999px; background: var(--border); margin: 0.6rem 0 0.4rem; overflow: hidden; }
+  .progress-bar > span { display: block; height: 100%; background: var(--accent); }
+  .checklist { font-size: 0.84rem; margin-top: 0.3rem; }
+  .checklist-row { display: flex; align-items: baseline; gap: 0.5rem; padding: 0.1rem 0; }
+  .checklist-row .marker { width: 1.1rem; flex-shrink: 0; text-align: center; }
+  .checklist-row.done .marker { color: var(--success); }
+  .checklist-row.in_progress .marker { color: var(--accent); }
+  .checklist-row.pending { color: var(--muted); }
+  .checklist-row .stage { color: var(--muted); font-size: 0.78rem; }
+  .checklist-gap { color: var(--muted); font-size: 0.78rem; padding-left: 1.6rem; }
+  .doc-summary { margin: 0.75rem 0 0; font-size: 0.9rem; line-height: 1.55; }
+  .doc-summary.muted { color: var(--muted); font-style: italic; }
   .viewer-title { min-width: 0; overflow-wrap: anywhere; }
   .viewer-empty { color: var(--muted); font-size: 0.9rem; margin: 1rem 0 0; }
   .viewer-panel .tree { max-height: 70vh; overflow-y: auto; padding-right: 0.25rem; }
@@ -223,8 +246,10 @@
           <button type="button" id="view-graph-btn">Graph</button>
         </div>
       </div>
+      <div class="job-progress" id="job-progress" style="display:none;"></div>
       <p class="viewer-empty" id="viewer-empty">Pick a document from the list to see its chunks, entities and graph here.</p>
       <div id="viewer-content" style="display:none;">
+        <p class="doc-summary" id="doc-summary"></p>
         <table id="summary-table"></table>
         <p class="model-note" id="truncated-note" style="display:none;"></p>
         <div id="graph-tree" class="tree"></div>
@@ -285,11 +310,101 @@ async function cancelJob(job) {
   loadRecentDocuments();
 }
 
+async function jobAction(job, action) {
+  await fetch(`${API}/jobs/${job.id}/${action}`, { method: "POST" });
+  loadRecentDocuments();
+}
+
+function isActive(job) {
+  return job.status === "queued" || job.status === "running" || job.status === "paused";
+}
+
+// Pause / Resume / Cancel for an active job, as buttons styled by `cls`.
+function jobControls(job, cls) {
+  const buttons = [];
+  if (!isActive(job) || job.cancel_requested) return buttons;
+  const add = (text, onClick, extra = "") => {
+    const btn = el("button", { class: `${cls} ${extra}`.trim(), type: "button", text });
+    btn.addEventListener("click", (evt) => {
+      evt.stopPropagation();
+      onClick();
+    });
+    buttons.push(btn);
+  };
+  if (job.status === "paused") add("Resume", () => jobAction(job, "resume"), cls === "link" ? "plain" : "");
+  else if (job.pause_requested) add("Resume", () => jobAction(job, "resume"), cls === "link" ? "plain" : "");
+  else add("Pause", () => jobAction(job, "pause"), cls === "link" ? "plain" : "secondary");
+  add("Cancel", () => cancelJob(job), cls === "link" ? "" : "secondary");
+  return buttons;
+}
+
+function formatEta(seconds) {
+  if (seconds === null || seconds === undefined) return "";
+  const total = Math.round(seconds);
+  if (total < 60) return "under a minute left";
+  const h = Math.floor(total / 3600);
+  const m = Math.round((total % 3600) / 60);
+  return h > 0 ? `about ${h}h ${m}m left` : `about ${m} min left`;
+}
+
+const STATE_MARKER = { done: "✓", in_progress: "⏳", pending: "○" };
+
+// The progress card at the top of the viewer while the open document is
+// still being ingested.
+function renderJobProgress(job) {
+  const box = document.getElementById("job-progress");
+  if (!job) {
+    box.style.display = "none";
+    box.innerHTML = "";
+    return;
+  }
+  box.innerHTML = "";
+  box.style.display = "block";
+  let label;
+  if (job.cancel_requested) label = "Cancelling…";
+  else if (job.status === "paused") label = "Paused. Resume to carry on from the next chunk.";
+  else if (job.pause_requested) label = "Pausing: finishing the chunks already started…";
+  else if (job.status === "queued") label = "Waiting to start…";
+  else label = `Ingesting${job.progress ? ` · ${job.progress}` : ""}`;
+  const eta = job.status === "running" && !job.pause_requested ? formatEta(job.eta_seconds) : "";
+  const labelBox = el("span", { class: "label" });
+  if (job.status === "running" || job.status === "queued") labelBox.appendChild(el("span", { class: "spinner" }));
+  labelBox.appendChild(el("span", { text: eta ? `${label} (${eta})` : label }));
+  const controls = el("span", { class: "controls" }, jobControls(job, ""));
+  box.appendChild(el("div", { class: "head" }, [labelBox, controls]));
+
+  if (!job.total_chunks) return;
+  const pct = Math.round((100 * job.chunks_done) / job.total_chunks);
+  box.appendChild(el("div", { class: "progress-bar" }, [el("span", { style: `width:${pct}%` })]));
+  box.appendChild(
+    el("div", {
+      class: "checklist-gap",
+      text: `${job.chunks_done.toLocaleString()} of ${job.total_chunks.toLocaleString()} chunks done (${pct}%)`,
+    })
+  );
+  const list = el("div", { class: "checklist" });
+  let previous = null;
+  for (const row of job.chunk_window || []) {
+    if (previous !== null && row.index > previous + 1) {
+      list.appendChild(el("div", { class: "checklist-gap", text: "⋮" }));
+    }
+    previous = row.index;
+    const line = el("div", { class: `checklist-row ${row.state}` }, [
+      el("span", { class: "marker", text: STATE_MARKER[row.state] || "?" }),
+      el("span", { text: `Chunk ${(row.index + 1).toLocaleString()}` }),
+    ]);
+    if (row.state === "in_progress" && row.stage) line.appendChild(el("span", { class: "stage", text: row.stage }));
+    list.appendChild(line);
+  }
+  box.appendChild(list);
+}
+
 function jobRow(job) {
   let status = job.status;
   let text = job.status;
   if (job.status === "running" || job.status === "queued") {
     if (job.cancel_requested) text = "cancelling…";
+    else if (job.pause_requested) text = "pausing…";
     else if (job.progress) text = `${job.status} · ${job.progress}`;
   }
   const name = el("span", { class: "name", text: displayName(job.filename) });
@@ -303,14 +418,7 @@ function jobRow(job) {
       : []),
     el("span", { text: `${job.doc_type} · ${formatTime(job.created_at * 1000)}` }),
   ]);
-  if ((job.status === "running" || job.status === "queued") && !job.cancel_requested) {
-    const btn = el("button", { class: "link", type: "button", text: "Cancel" });
-    btn.addEventListener("click", (evt) => {
-      evt.stopPropagation();
-      cancelJob(job);
-    });
-    meta.appendChild(btn);
-  }
+  for (const btn of jobControls(job, "link")) meta.appendChild(btn);
   if (job.status === "cancelled" || job.status === "failed") {
     const btn = el("button", { class: "link", type: "button", text: "✕", title: "Remove from list" });
     btn.setAttribute("aria-label", "Remove from list");
@@ -323,7 +431,7 @@ function jobRow(job) {
   const item = el("li", {}, [name, meta]);
   if (job.doc_id) {
     item.dataset.docId = job.doc_id;
-    item.addEventListener("click", () => showGraph(job.doc_id));
+    item.addEventListener("click", () => { followJobId = null; showGraph(job.doc_id); });
   }
   return item;
 }
@@ -373,13 +481,36 @@ function docRow(doc) {
   });
   item.querySelector(".meta").appendChild(btn);
   item.dataset.docId = doc.id;
-  item.addEventListener("click", () => showGraph(doc.id));
+  item.addEventListener("click", () => { followJobId = null; showGraph(doc.id); });
   return item;
+}
+
+// While the open document is being ingested, keep its progress card up to
+// date, and reload its data once the ingest ends.
+async function refreshOpenDocumentProgress(jobs) {
+  if (followJobId && currentDocId === null) {
+    const followed = jobs.find((j) => j.id === followJobId);
+    if (followed && followed.doc_id && isActive(followed)) {
+      await showGraph(followed.doc_id);
+      return;
+    }
+  }
+  const job = currentDocId ? jobs.find((j) => j.doc_id === currentDocId && isActive(j)) : null;
+  if (job) {
+    progressJobId = job.id;
+    renderJobProgress(job);
+  } else if (progressJobId) {
+    const ended = jobs.find((j) => j.id === progressJobId);
+    progressJobId = null;
+    renderJobProgress(null);
+    if (currentDocId && ended && ended.status !== "cancelled") await showGraph(currentDocId);
+    else if (ended && ended.status === "cancelled") clearViewer();
+  }
 }
 
 async function handleFinishedJobs(jobs) {
   for (const job of jobs) {
-    if (!myJobs.has(job.id) || job.status === "queued" || job.status === "running") continue;
+    if (!myJobs.has(job.id) || isActive(job)) continue;
     myJobs.delete(job.id);
     const name = displayName(job.filename);
     if (job.status === "succeeded") {
@@ -391,7 +522,9 @@ async function handleFinishedJobs(jobs) {
             ? `Done: ${name}. Continued where the earlier run stopped (${job.result.resumed_chunks} of ${job.result.chunk_count} chunks were already done).`
             : `Done: ${name}.`
       );
-      await showGraph(job.result.document.id, job.result);
+      // Open it unless another document was picked meanwhile.
+      const docId = job.result.document.id;
+      if (currentDocId === null || currentDocId === docId || followJobId === job.id) await showGraph(docId, job.result);
     } else if (job.status === "failed") {
       setStatusText("error", `Failed: ${name}: ${job.error || "unknown error"}`);
     } else if (job.status === "cancelled") {
@@ -408,6 +541,7 @@ async function loadRecentDocuments() {
   try {
     const [jobsRes, docsRes] = await Promise.all([fetch(`${API}/jobs`), fetch(`${API}/documents`)]);
     jobs = jobsRes.ok ? await jobsRes.json() : [];
+    lastJobs = jobs;
     docs = await docsRes.json();
   } catch (e) {
     list.innerHTML = "";
@@ -435,8 +569,9 @@ async function loadRecentDocuments() {
   }
 
   await handleFinishedJobs(jobs);
+  await refreshOpenDocumentProgress(jobs);
 
-  const active = jobs.some((j) => j.status === "queued" || j.status === "running");
+  const active = jobs.some(isActive);
   if (active || myJobs.size > 0) refreshTimer = setTimeout(loadRecentDocuments, 2000);
 }
 
@@ -898,6 +1033,11 @@ document.getElementById("view-graph-btn").addEventListener("click", () => setRes
 
 let currentDocId = null;
 let showRequest = 0;
+// The job whose progress card is showing, and the one just uploaded from
+// this tab (opened in the viewer as soon as its document exists).
+let progressJobId = null;
+let followJobId = null;
+let lastJobs = [];
 
 function markSelectedDocument() {
   for (const li of document.querySelectorAll("#doc-list li")) {
@@ -916,6 +1056,8 @@ function showViewerMessage(text, cls = "") {
 
 function clearViewer() {
   currentDocId = null;
+  progressJobId = null;
+  renderJobProgress(null);
   currentDump = null;
   document.getElementById("viewer-title").textContent = "Document data";
   showViewerMessage("Pick a document from the list to see its chunks, entities and graph here.");
@@ -924,7 +1066,16 @@ function clearViewer() {
 
 async function showGraph(docId, resultForSummary) {
   const request = ++showRequest;
+  if (docId !== currentDocId) {
+    progressJobId = null;
+    renderJobProgress(null);
+  }
   currentDocId = docId;
+  const activeJob = lastJobs.find((j) => j.doc_id === docId && isActive(j));
+  if (activeJob) {
+    progressJobId = activeJob.id;
+    renderJobProgress(activeJob);
+  }
   markSelectedDocument();
   document.getElementById("viewer-title").textContent = "Document data";
   showViewerMessage("Loading…");
@@ -952,6 +1103,7 @@ async function showGraph(docId, resultForSummary) {
   document.getElementById("viewer-empty").style.display = "none";
   document.getElementById("view-toggle").style.display = "flex";
   document.getElementById("viewer-content").style.display = "block";
+  renderDocSummary(dump.document);
   if (resultForSummary) renderSummary(resultForSummary);
   else document.getElementById("summary-table").innerHTML = "";
   const note = document.getElementById("truncated-note");
@@ -963,6 +1115,20 @@ async function showGraph(docId, resultForSummary) {
   }
   renderTree(dump);
   setResultView(resultView);
+}
+
+function renderDocSummary(doc) {
+  const box = document.getElementById("doc-summary");
+  if (doc.summary) {
+    box.className = "doc-summary";
+    box.textContent = doc.summary;
+  } else if (doc.ingestion_complete === false) {
+    box.className = "doc-summary muted";
+    box.textContent = "A short summary will appear here when ingestion finishes.";
+  } else {
+    box.className = "doc-summary muted";
+    box.textContent = "No summary for this document (it was ingested before summaries were added).";
+  }
 }
 
 function setStatus(html) {
@@ -998,7 +1164,9 @@ document.getElementById("ingest-form").addEventListener("submit", async (evt) =>
     }
     const { job_id } = await res.json();
     myJobs.add(job_id);
-    setStatusText("", `Started ingesting ${fileInput.files[0].name}. Its progress shows in Recent documents below.`);
+    followJobId = job_id;
+    clearViewer();
+    setStatusText("", `Started ingesting ${fileInput.files[0].name}. Its progress shows below as soon as the file is read.`);
     fileInput.value = "";
     document.getElementById("submit-btn").disabled = false;
     loadRecentDocuments();

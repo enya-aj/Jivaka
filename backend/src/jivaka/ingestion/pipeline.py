@@ -16,6 +16,7 @@ from jivaka.db.graph_reader import find_documents_by_hash, get_document_graph
 from jivaka.db.schema import ensure_schema
 from jivaka.deid import Deidentifier, build_deidentifier
 from jivaka.ingestion.chunking.selector import get_chunker
+from jivaka.ingestion.embedder import Embedder, OllamaEmbedder
 from jivaka.ingestion.extraction.base import EntityExtractor
 from jivaka.ingestion.extraction.llm_client import OpenRouterClient, build_extraction_client
 from jivaka.ingestion.extraction.llm_extractor import LLMEntityExtractor
@@ -35,8 +36,19 @@ from jivaka.ingestion.models import (
 )
 from jivaka.ingestion.ocr.detector import needs_ocr
 from jivaka.ingestion.ocr.easyocr_backend import ocr_image
+from jivaka.ingestion.summarizer import DocumentSummarizer, LLMDocumentSummarizer
+from jivaka.ingestion.text_utils import display_filename, normalize_term
 
 logger = logging.getLogger(__name__)
+
+MAX_SUMMARY_KEY_TERMS = 20
+MAX_SUMMARY_EXCERPT_CHARS = 3500
+
+# Chunk embeddings come from the local Ollama even when extraction runs on
+# OpenRouter, so they get their own small limit rather than OpenRouter's.
+_embed_slots = threading.BoundedSemaphore(2)
+
+ChunkEventCallback = Callable[[str, int, int], None]
 
 
 # Serializes ingests of identical content within this process, so two
@@ -76,13 +88,26 @@ def ingest_document(
     on_progress: Optional[Callable[[int, int], None]] = None,
     deidentifier: Optional[Deidentifier] = None,
     on_document: Optional[Callable[[str], None]] = None,
+    on_chunk_event: Optional[ChunkEventCallback] = None,
+    on_stage: Optional[Callable[[str], None]] = None,
+    embedder: Optional[Embedder] = None,
+    summarizer: Optional[DocumentSummarizer] = None,
 ) -> IngestionResult:
-    """Orchestrates intake -> OCR fallback -> chunking -> entity extraction
-    -> definition linking -> graph write for a single document.
+    """Orchestrates intake -> OCR fallback -> chunking -> embedding + entity
+    extraction -> definition linking -> graph write -> summary for a single
+    document.
 
     on_document(doc_id) is called once the Document node is written, and
     on_progress(done, total) after each chunk (with done=0 once chunking is
-    finished). Either may raise IngestionCancelled to stop the run."""
+    finished). Either may raise IngestionCancelled to stop the run; they run
+    between chunks, so they can also block to pause it.
+
+    on_chunk_event(event, index, total) reports per-chunk progress for the
+    page's checklist: "chunk_count", then "resumed" for chunks reused from an
+    interrupted run, and "embedding" / "extracting" / "writing" / "done" per
+    chunk (index is the chunk's 0-based order). It may be called from worker
+    threads. on_stage(label) names document-level steps ("summarizing")
+    and may raise IngestionCancelled too."""
     start = time.monotonic()
     settings = get_settings()
     provider, max_concurrency = "ollama", settings.ingest_max_concurrency
@@ -93,6 +118,10 @@ def ingest_document(
         extractor = LLMEntityExtractor(client=client)
         logger.info("Extracting %s with %s (%s at once)", path.name, provider, max_concurrency)
     definition_source = definition_source or get_definition_source(settings.definition_source)
+    if embedder is None and settings.ingest_embed_chunks:
+        embedder = OllamaEmbedder()
+    if summarizer is None and settings.ingest_summaries:
+        summarizer = LLMDocumentSummarizer()
 
     ensure_schema(graph)
     writer = GraphWriter(graph)
@@ -117,6 +146,10 @@ def ingest_document(
             on_document,
             resume_from=interrupted,
             llm=(provider, max_concurrency),
+            on_chunk_event=on_chunk_event,
+            on_stage=on_stage,
+            embedder=embedder,
+            summarizer=summarizer,
         )
 
 
@@ -234,8 +267,17 @@ def _ingest_loaded(
     on_document: Optional[Callable[[str], None]] = None,
     resume_from: Optional[dict] = None,
     llm: Optional[tuple[str, int]] = None,
+    on_chunk_event: Optional[ChunkEventCallback] = None,
+    on_stage: Optional[Callable[[str], None]] = None,
+    embedder: Optional[Embedder] = None,
+    summarizer: Optional[DocumentSummarizer] = None,
 ) -> IngestionResult:
     llm = llm or ("ollama", settings.ingest_max_concurrency)
+
+    def chunk_event(event: str, index: int = 0, total: int = 0) -> None:
+        if on_chunk_event:
+            on_chunk_event(event, index, total)
+
     ocr_pages_used = 0
     page_texts: list[str] = []
     for page in loaded.pages:
@@ -278,6 +320,7 @@ def _ingest_loaded(
         chunks = chunker.chunk(document.id, full_text)
         for chunk in chunks:
             chunk.deidentified = is_patient_record
+        chunk_event("chunk_count", 0, len(chunks))
         if on_progress:
             on_progress(0, len(chunks))
 
@@ -316,16 +359,37 @@ def _ingest_loaded(
             definitions_matched += d_matched
             definitions_missing += e_count - d_matched
             resumed_chunks += 1
+            chunk_event("resumed", chunk.order)
         if on_progress and resumed_chunks:
             on_progress(resumed_chunks, len(chunks))
 
         failed_chunks = 0
         reused_extractions = 0
+        chunks_embedded = 0
+        key_terms: list[str] = []
+        seen_terms: set[str] = set()
         progress = resumed_chunks
-        extracted = _extract_concurrently(todo, extractor, definition_source, *llm)
+        extracted = _extract_concurrently(
+            todo, extractor, definition_source, *llm, embedder=embedder, on_chunk_event=on_chunk_event
+        )
         with closing(extracted):  # stops the workers right away if this loop raises
-            for chunk, extraction, definitions, reused in extracted:
+            for chunk, extraction, definitions, reused, embedding in extracted:
+                chunk_event("writing", chunk.order)
                 e_count, r_count, d_matched, d_missing = writer.write_extracted_chunk(chunk, extraction, definitions)
+                if embedding is not None:
+                    try:
+                        writer.set_chunk_embedding(chunk.id, embedding)
+                        chunks_embedded += 1
+                    except Exception:
+                        logger.exception("Storing the embedding failed for chunk %s", chunk.id)
+                for entity in extraction.entities:
+                    if len(key_terms) >= MAX_SUMMARY_KEY_TERMS:
+                        break
+                    key = normalize_term(entity.name)
+                    if key not in seen_terms:
+                        seen_terms.add(key)
+                        key_terms.append(entity.name)
+                chunk_event("done", chunk.order)
                 entity_count += e_count
                 relation_count += r_count
                 definitions_matched += d_matched
@@ -335,6 +399,13 @@ def _ingest_loaded(
                 progress += 1
                 if on_progress:
                     on_progress(progress, len(chunks))
+
+        # One extra call to the local model per document. Best-effort: a
+        # missing summary never fails the ingest.
+        if summarizer is not None:
+            if on_stage:
+                on_stage("summarizing")
+            _write_summary(writer, document, chunks, key_terms, summarizer)
     except IngestionCancelled:
         writer.delete_document(document.id)
         raise
@@ -353,9 +424,46 @@ def _ingest_loaded(
         resumed_chunks=resumed_chunks,
         failed_chunks=failed_chunks,
         reused_extractions=reused_extractions,
+        chunks_embedded=chunks_embedded,
     )
     writer.mark_document_complete(result)
     return result
+
+
+def _write_summary(
+    writer: GraphWriter,
+    document: Document,
+    chunks: list[Chunk],
+    key_terms: list[str],
+    summarizer: DocumentSummarizer,
+) -> None:
+    excerpt = ""
+    for chunk in chunks:
+        if len(excerpt) >= MAX_SUMMARY_EXCERPT_CHARS:
+            break
+        excerpt += chunk.text + "\n\n"
+    try:
+        summary = summarizer.summarize(
+            display_filename(document.filename), excerpt, key_terms
+        )
+        if summary:
+            writer.set_document_summary(document.id, summary)
+    except Exception:
+        logger.exception("Summary step failed for document %s", document.id)
+
+
+def _embed(embedder: Optional[Embedder], chunk: Chunk) -> Optional[list[float]]:
+    """Best-effort: a chunk that fails to embed keeps its entities and
+    definitions; it just isn't found by vector search until
+    `jivaka embed-backfill` fills it in."""
+    if embedder is None:
+        return None
+    try:
+        with _embed_slots:
+            return embedder.embed_one(chunk.text)
+    except Exception:
+        logger.exception("Embedding failed for chunk %s", chunk.id)
+        return None
 
 
 def _chunk_size(settings: Settings, doc_type: DocType) -> int:
@@ -373,9 +481,12 @@ def _extract_concurrently(
     definition_source: DefinitionSource,
     provider: str,
     max_concurrency: int,
+    embedder: Optional[Embedder] = None,
+    on_chunk_event: Optional[ChunkEventCallback] = None,
 ):
-    """Yields (chunk, extraction, definitions by entity id, reused) in chunk
-    order, while up to max_concurrency LLM extractions run in worker threads.
+    """Yields (chunk, extraction, definitions by entity id, reused, embedding)
+    in chunk order, while up to max_concurrency LLM extractions (each with
+    its chunk's embedding) run in worker threads.
 
     Only the caller writes to the graph, so writes stay sequential and a
     chunk is only ever written once its extraction is done. A few chunks are
@@ -389,14 +500,22 @@ def _extract_concurrently(
     max_concurrency = max(1, max_concurrency)
     slots = _llm_semaphore(provider, max_concurrency)
 
-    def work(chunk: Chunk) -> _Extracted:
+    def event(name: str, chunk: Chunk) -> None:
+        if on_chunk_event:
+            on_chunk_event(name, chunk.order, 0)
+
+    def work(chunk: Chunk) -> tuple[ChunkExtraction, dict[str, Optional[Definition]], Optional[list[float]]]:
+        if embedder is not None:
+            event("embedding", chunk)
+        embedding = _embed(embedder, chunk)
         with slots:
+            event("extracting", chunk)
             extraction = extractor.extract(chunk)
         definitions = {
             entity.id: definition_source.lookup(entity.normalized_name, entity.entity_type)
             for entity in extraction.entities
         }
-        return extraction, definitions
+        return extraction, definitions, embedding
 
     by_text: dict[str, Future] = {}
     pending: deque[tuple[Chunk, Future, bool]] = deque()
@@ -420,17 +539,17 @@ def _extract_concurrently(
             if not pending:
                 break
             chunk, future, reused = pending.popleft()
-            extraction, definitions = future.result()
+            extraction, definitions, embedding = future.result()
             if reused:
                 if extraction.failed:
                     # Don't copy a failure; try this chunk on its own.
-                    extraction, definitions = work(chunk)
+                    extraction, definitions, embedding = work(chunk)
                     reused = False
                 else:
                     extraction, definitions = _copy_extraction(extraction, definitions, chunk)
             elif len(by_text) > 10_000:
                 by_text.clear()  # bound memory on very large documents
-            yield chunk, extraction, definitions, reused
+            yield chunk, extraction, definitions, reused, embedding
         completed = True
     finally:
         executor.shutdown(wait=completed, cancel_futures=True)

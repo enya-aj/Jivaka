@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
+from jivaka.ingestion.embedder import OllamaEmbedder
 from jivaka.chat.service import ChatEvent, ChatService
 from jivaka.config import get_settings
 from jivaka.db.falkor_client import get_graph
@@ -39,7 +40,7 @@ def chat_endpoint(request: ChatRequest) -> StreamingResponse:
     """Answers the last question as Server-Sent Events: `status`
     (searching/writing), `sources` (the numbered chunks the answer may cite),
     `token` (answer text, streamed), then `done` - or `error`."""
-    service = ChatService(get_graph(), top_k=get_settings().retrieval_top_k)
+    service = ChatService(get_graph(), top_k=get_settings().retrieval_top_k, embedder=OllamaEmbedder())
     events = service.answer([m.model_dump() for m in request.messages])
     return StreamingResponse(
         _sse(events),

@@ -62,6 +62,8 @@ def _run_ingest_job(job_id: str, path: Path, doc_type: DocType) -> None:
     job_registry.update_job(job_id, status=job_registry.JobStatus.running, progress="reading file")
 
     def check_cancel() -> None:
+        # Between chunks: park here while paused, then stop if cancelled.
+        job_registry.wait_while_paused(job_id)
         if job.cancel_requested:
             raise IngestionCancelled()
 
@@ -73,10 +75,23 @@ def _run_ingest_job(job_id: str, path: Path, doc_type: DocType) -> None:
         job_registry.update_job(job_id, progress=f"chunk {done}/{total}")
         check_cancel()
 
+    def on_chunk_event(event: str, index: int, total: int) -> None:
+        job_registry.record_chunk_event(job_id, event, index, total)
+
+    def on_stage(stage: str) -> None:
+        job_registry.update_job(job_id, progress=stage)
+        check_cancel()
+
     try:
         graph = get_graph()
         result = ingest_document(
-            path=path, doc_type=doc_type, graph=graph, on_progress=on_progress, on_document=on_document
+            path=path,
+            doc_type=doc_type,
+            graph=graph,
+            on_progress=on_progress,
+            on_document=on_document,
+            on_chunk_event=on_chunk_event,
+            on_stage=on_stage,
         )
         if result.duplicate:
             # Already ingested from an identical file, so this copy isn't needed.
@@ -119,6 +134,24 @@ async def get_job_endpoint(job_id: str) -> dict:
 @router.post("/jobs/{job_id}/cancel")
 async def cancel_job_endpoint(job_id: str) -> dict:
     job = job_registry.request_cancel(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return job.to_dict()
+
+
+@router.post("/jobs/{job_id}/pause")
+async def pause_job_endpoint(job_id: str) -> dict:
+    """Pauses an ingest after the chunks already being extracted are
+    written. Paused ingests still end if the backend restarts."""
+    job = job_registry.request_pause(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return job.to_dict()
+
+
+@router.post("/jobs/{job_id}/resume")
+async def resume_job_endpoint(job_id: str) -> dict:
+    job = job_registry.request_resume(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
     return job.to_dict()

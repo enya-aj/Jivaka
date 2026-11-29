@@ -34,7 +34,7 @@ def test_ingest_job_reports_document_and_progress(monkeypatch, tmp_path):
     monkeypatch.setattr(routes, "get_graph", lambda: None)
     seen = {}
 
-    def fake_ingest(path, doc_type, graph, on_progress, on_document):
+    def fake_ingest(path, doc_type, graph, on_progress, on_document, **_):
         result = _result(path.name)
         on_document(result.document.id)
         seen["after_document"] = get_job(job_ids[0]).to_dict()
@@ -73,7 +73,7 @@ def test_cancel_stops_a_running_ingest(monkeypatch, tmp_path):
     started = threading.Event()
     release = threading.Event()
 
-    def fake_ingest(path, doc_type, graph, on_progress, on_document):
+    def fake_ingest(path, doc_type, graph, on_progress, on_document, **_):
         on_document("doc-1")
         started.set()
         release.wait(5)
@@ -213,3 +213,77 @@ def test_models_endpoint_reports_each_doc_type(monkeypatch):
     assert body["ingest"]["textbook"] == {"provider": "openrouter", "model": "vendor/free-model:free"}
     assert body["ingest"]["patient_record"] == {"provider": "ollama", "model": "llama3"}
     assert body["chat"] == {"provider": "ollama", "model": "llama3"}
+
+
+def test_pause_parks_the_ingest_until_resumed(monkeypatch, tmp_path):
+    monkeypatch.setattr(routes, "get_graph", lambda: None)
+    started = threading.Event()
+    release = threading.Event()
+    passed_boundary = threading.Event()
+
+    def fake_ingest(path, doc_type, graph, on_progress, on_document, on_chunk_event, **_):
+        on_document("doc-1")
+        on_chunk_event("chunk_count", 0, 3)
+        on_chunk_event("extracting", 0, 0)
+        started.set()
+        release.wait(5)
+        on_chunk_event("done", 0, 0)
+        on_progress(1, 3)  # chunk boundary: blocks here while paused
+        passed_boundary.set()
+        return _result(path.name)
+
+    monkeypatch.setattr(routes, "ingest_document", fake_ingest)
+    client = TestClient(app)
+    job = routes.job_registry.create_job(filename="book.txt", doc_type="textbook")
+    upload = tmp_path / "upload.txt"
+    upload.write_text("x")
+
+    worker = threading.Thread(target=routes._run_ingest_job, args=(job.id, upload, "textbook"))
+    worker.start()
+    assert started.wait(5)
+    running = client.get(f"/jobs/{job.id}").json()
+    assert running["chunk_window"][0] == {"index": 0, "state": "in_progress", "stage": "extracting entities"}
+
+    assert client.post(f"/jobs/{job.id}/pause").json()["pause_requested"] is True
+    release.set()
+    for _ in range(50):
+        if client.get(f"/jobs/{job.id}").json()["status"] == "paused":
+            break
+        threading.Event().wait(0.1)
+    paused = client.get(f"/jobs/{job.id}").json()
+    assert paused["status"] == "paused"
+    assert paused["chunks_done"] == 1
+    assert not passed_boundary.is_set()
+
+    client.post(f"/jobs/{job.id}/resume")
+    worker.join(5)
+    assert passed_boundary.is_set()
+    assert client.get(f"/jobs/{job.id}").json()["status"] == "succeeded"
+
+
+def test_cancel_ends_a_paused_ingest(monkeypatch, tmp_path):
+    monkeypatch.setattr(routes, "get_graph", lambda: None)
+    paused_now = threading.Event()
+
+    def fake_ingest(path, doc_type, graph, on_progress, on_document, **_):
+        routes.job_registry.request_pause(job.id)
+        paused_now.set()
+        on_document("doc-1")  # parks, then raises IngestionCancelled
+        raise AssertionError("should have been cancelled")
+
+    monkeypatch.setattr(routes, "ingest_document", fake_ingest)
+    client = TestClient(app)
+    job = routes.job_registry.create_job(filename="book.txt", doc_type="textbook")
+    upload = tmp_path / "upload.txt"
+    upload.write_text("x")
+
+    worker = threading.Thread(target=routes._run_ingest_job, args=(job.id, upload, "textbook"))
+    worker.start()
+    assert paused_now.wait(5)
+    for _ in range(50):
+        if client.get(f"/jobs/{job.id}").json()["status"] == "paused":
+            break
+        threading.Event().wait(0.1)
+    client.post(f"/jobs/{job.id}/cancel")
+    worker.join(5)
+    assert client.get(f"/jobs/{job.id}").json()["status"] == "cancelled"
