@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Jivaka — Ingestion</title>
 <style>
   :root {
@@ -38,7 +39,8 @@
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
     line-height: 1.5;
   }
-  .wrap { max-width: 860px; margin: 0 auto; }
+  .wrap { max-width: 1400px; margin: 0 auto; }
+  .ingest-panel form, .ingest-panel #status-line { max-width: 640px; }
   h1 { font-size: 1.4rem; margin-bottom: 0.25rem; }
   .subtitle { color: var(--muted); margin-top: 0; margin-bottom: 2rem; font-size: 0.9rem; }
   .panel {
@@ -153,6 +155,34 @@
   .provider.openrouter { color: var(--warning); }
   .provider.ollama { color: var(--success); }
   .model-note { font-size: 0.8rem; color: var(--muted); margin: -0.6rem 0 1rem; }
+  /* Document data on the left, the document list beside it on the right. */
+  .workspace {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(280px, 380px);
+    gap: 1.5rem;
+    align-items: start;
+  }
+  .workspace .panel { margin-bottom: 0; }
+  .docs-panel {
+    position: sticky;
+    top: 1rem;
+    max-height: calc(100vh - 2rem);
+    overflow-y: auto;
+  }
+  .docs-panel .doc-list li { flex-direction: column; gap: 0.25rem; }
+  .docs-panel .doc-list .meta { flex-wrap: wrap; white-space: normal; }
+  .doc-list li.selected {
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+  .viewer-panel { min-height: 320px; }
+  .viewer-title { min-width: 0; overflow-wrap: anywhere; }
+  .viewer-empty { color: var(--muted); font-size: 0.9rem; margin: 1rem 0 0; }
+  .viewer-panel .tree { max-height: 70vh; overflow-y: auto; padding-right: 0.25rem; }
+  @media (max-width: 900px) {
+    .workspace { grid-template-columns: minmax(0, 1fr); }
+    .docs-panel { position: static; max-height: 50vh; order: -1; }
+  }
   @media (max-width: 600px) {
     .doc-list li { flex-wrap: wrap; }
     .doc-list .meta { flex-wrap: wrap; white-space: normal; }
@@ -166,7 +196,7 @@
 
   <div class="model-bar" id="model-bar" role="status" aria-live="polite">Loading models…</div>
 
-  <div class="panel">
+  <div class="panel ingest-panel">
     <h2>Ingest a document</h2>
     <form id="ingest-form">
       <label for="file">Document</label>
@@ -184,23 +214,28 @@
     <div id="status-line"></div>
   </div>
 
-  <div class="panel" id="result-panel" style="display:none;">
-    <div class="panel-header">
-      <h2>Result</h2>
-      <div class="view-toggle">
-        <button type="button" id="view-tree-btn" class="active">Tree</button>
-        <button type="button" id="view-graph-btn">Graph</button>
+  <div class="workspace">
+    <div class="panel viewer-panel" id="result-panel">
+      <div class="panel-header">
+        <h2 class="viewer-title" id="viewer-title">Document data</h2>
+        <div class="view-toggle" id="view-toggle" style="display:none;">
+          <button type="button" id="view-tree-btn" class="active">Tree</button>
+          <button type="button" id="view-graph-btn">Graph</button>
+        </div>
+      </div>
+      <p class="viewer-empty" id="viewer-empty">Pick a document from the list to see its chunks, entities and graph here.</p>
+      <div id="viewer-content" style="display:none;">
+        <table id="summary-table"></table>
+        <p class="model-note" id="truncated-note" style="display:none;"></p>
+        <div id="graph-tree" class="tree"></div>
+        <div id="graph-diagram" style="display:none;"></div>
       </div>
     </div>
-    <table id="summary-table"></table>
-    <p class="model-note" id="truncated-note" style="display:none;"></p>
-    <div id="graph-tree" class="tree"></div>
-    <div id="graph-diagram" style="display:none;"></div>
-  </div>
 
-  <div class="panel">
-    <h2>Recent documents</h2>
-    <ul class="doc-list" id="doc-list"><li class="empty">Loading…</li></ul>
+    <div class="panel docs-panel">
+      <h2>Recent documents</h2>
+      <ul class="doc-list" id="doc-list"><li class="empty">Loading…</li></ul>
+    </div>
   </div>
 </div>
 
@@ -286,7 +321,10 @@ function jobRow(job) {
     meta.appendChild(btn);
   }
   const item = el("li", {}, [name, meta]);
-  if (job.doc_id) item.addEventListener("click", () => showGraph(job.doc_id));
+  if (job.doc_id) {
+    item.dataset.docId = job.doc_id;
+    item.addEventListener("click", () => showGraph(job.doc_id));
+  }
   return item;
 }
 
@@ -308,6 +346,7 @@ async function deleteDocument(doc, interrupted) {
   const res = await fetch(`${API}/documents/${doc.id}`, { method: "DELETE" });
   if (res.ok) {
     setStatusText("", `Deleted: ${name}.`);
+    if (doc.id === currentDocId) clearViewer();
   } else {
     const body = await res.json().catch(() => ({}));
     setStatusText("error", body.detail || `Could not delete ${name}.`);
@@ -333,6 +372,7 @@ function docRow(doc) {
     deleteDocument(doc, status === "interrupted");
   });
   item.querySelector(".meta").appendChild(btn);
+  item.dataset.docId = doc.id;
   item.addEventListener("click", () => showGraph(doc.id));
   return item;
 }
@@ -391,6 +431,7 @@ async function loadRecentDocuments() {
     }
     for (const job of shownJobs) list.appendChild(jobRow(job));
     for (const doc of shownDocs) list.appendChild(docRow(doc));
+    markSelectedDocument();
   }
 
   await handleFinishedJobs(jobs);
@@ -855,22 +896,62 @@ function setResultView(view) {
 document.getElementById("view-tree-btn").addEventListener("click", () => setResultView("tree"));
 document.getElementById("view-graph-btn").addEventListener("click", () => setResultView("graph"));
 
+let currentDocId = null;
+let showRequest = 0;
+
+function markSelectedDocument() {
+  for (const li of document.querySelectorAll("#doc-list li")) {
+    li.classList.toggle("selected", Boolean(currentDocId) && li.dataset.docId === currentDocId);
+  }
+}
+
+function showViewerMessage(text, cls = "") {
+  document.getElementById("viewer-content").style.display = "none";
+  document.getElementById("view-toggle").style.display = "none";
+  const msg = document.getElementById("viewer-empty");
+  msg.className = `viewer-empty ${cls}`.trim();
+  msg.textContent = text;
+  msg.style.display = "block";
+}
+
+function clearViewer() {
+  currentDocId = null;
+  currentDump = null;
+  document.getElementById("viewer-title").textContent = "Document data";
+  showViewerMessage("Pick a document from the list to see its chunks, entities and graph here.");
+  markSelectedDocument();
+}
+
 async function showGraph(docId, resultForSummary) {
+  const request = ++showRequest;
+  currentDocId = docId;
+  markSelectedDocument();
+  document.getElementById("viewer-title").textContent = "Document data";
+  showViewerMessage("Loading…");
+  // When the panels are stacked (narrow screens), bring the data into view.
+  if (window.matchMedia("(max-width: 900px)").matches) {
+    document.getElementById("result-panel").scrollIntoView({ behavior: "smooth", block: "start" });
+  }
   let res;
   try {
     res = await fetch(`${API}/documents/${docId}/graph`);
   } catch (e) {
-    setStatusText("error", "Couldn't load this document's graph: the server didn't answer.");
+    if (request === showRequest) showViewerMessage("Couldn't load this document's data: the server didn't answer.", "error");
     return;
   }
+  if (request !== showRequest) return; // another document was picked meanwhile
   if (!res.ok) {
-    setStatusText("error", `Couldn't load this document's graph (server error ${res.status}).`);
+    showViewerMessage(`Couldn't load this document's data (server error ${res.status}).`, "error");
     return;
   }
   const dump = await res.json();
+  if (request !== showRequest) return;
   currentDump = dump;
   graphDiagramBuilt = false;
-  document.getElementById("result-panel").style.display = "block";
+  document.getElementById("viewer-title").textContent = displayName(dump.document.filename) || dump.document.id;
+  document.getElementById("viewer-empty").style.display = "none";
+  document.getElementById("view-toggle").style.display = "flex";
+  document.getElementById("viewer-content").style.display = "block";
   if (resultForSummary) renderSummary(resultForSummary);
   else document.getElementById("summary-table").innerHTML = "";
   const note = document.getElementById("truncated-note");
