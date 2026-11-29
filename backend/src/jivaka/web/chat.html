@@ -30,6 +30,8 @@
     }
   }
   * { box-sizing: border-box; }
+  /* Keep the hidden attribute working on elements whose class sets display. */
+  [hidden] { display: none !important; }
   html, body { height: 100%; }
   body {
     margin: 0;

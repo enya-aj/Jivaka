@@ -32,6 +32,8 @@
     }
   }
   * { box-sizing: border-box; }
+  /* Keep the hidden attribute working on elements whose class sets display. */
+  [hidden] { display: none !important; }
   body {
     margin: 0;
     padding: 2rem 1.5rem 4rem;

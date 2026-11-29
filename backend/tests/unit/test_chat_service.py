@@ -113,3 +113,13 @@ def test_scope_limits_every_search(monkeypatch):
     list(ChatService(graph=None, llm=FakeLLM(), scope=["doc-a"]).answer([*history, {"role": "user", "content": "And now?"}]))
 
     assert len(scopes) >= 2 and all(s == ["doc-a"] for s in scopes)
+
+
+def test_translated_terms_accept_objects_from_the_model():
+    class ObjectLLM(FakeLLM):
+        def generate_json(self, prompt):
+            return {"terms": [{"disease": "Dengue Fever", "thai": "โรคไข้เลือดออก"}, "fever", {"body part": None}]}
+
+    terms = ChatService(graph=None, llm=ObjectLLM())._translated_terms("อาการของโรคไข้เลือดออก")
+
+    assert terms == ["dengue fever", "โรคไข้เลือดออก", "fever"]

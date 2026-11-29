@@ -127,7 +127,7 @@ def search(
                 scores[chunk_id] += hits * weight
     elif doc_ids:
         rows = graph.query(
-            f"MATCH (c:Chunk) WHERE c.doc_id IN $doc_ids AND {_readable(include_patients)} "
+            f"MATCH (c:Chunk) WHERE c.doc_id IN $doc_ids WITH c WHERE {_readable(include_patients)} "
             "RETURN c.id ORDER BY c.order LIMIT $limit",
             params={"doc_ids": doc_ids, "limit": top_k},
         ).result_set
@@ -182,7 +182,11 @@ def _mention_counts(
 ) -> list[tuple[str, int]]:
     doc_filter = "AND c.doc_id IN $doc_ids " if doc_ids is not None else ""
     rows = graph.query(
-        f"MATCH (c:Chunk)-[:MENTIONS]->(e:Entity) WHERE e.normalized_name IN $names AND {_readable(include_patients)} "
+        # Start from the indexed entity names. With the chunk filter in the
+        # same WHERE, FalkorDB scans every Chunk first, which takes seconds
+        # on a large graph and hits its 1-second query timeout.
+        "MATCH (e:Entity) WHERE e.normalized_name IN $names WITH e "
+        f"MATCH (c:Chunk)-[:MENTIONS]->(e) WHERE {_readable(include_patients)} "
         f"{doc_filter}RETURN c.id, count(DISTINCT e.normalized_name)",
         params={"names": sorted(names), "doc_ids": doc_ids or []},
     ).result_set
@@ -194,7 +198,8 @@ def load_chunks(graph: Graph, chunk_ids: Sequence[str], include_patients: bool =
     chunks that haven't been de-identified are never returned, and none at
     all when include_patients is false."""
     rows = graph.query(
-        f"MATCH (d:Document)-[:HAS_CHUNK]->(c:Chunk) WHERE c.id IN $ids AND {_readable(include_patients)} "
+        f"MATCH (c:Chunk) WHERE c.id IN $ids WITH c WHERE {_readable(include_patients)} "
+        "MATCH (d:Document)-[:HAS_CHUNK]->(c) "
         "RETURN c, d.doc_type, d.filename, d.pseudonym",
         params={"ids": list(chunk_ids)},
     ).result_set
@@ -221,7 +226,8 @@ def load_chunks(graph: Graph, chunk_ids: Sequence[str], include_patients: bool =
         return []
 
     rows = graph.query(
-        "MATCH (c:Chunk)-[:MENTIONS]->(e:Entity) WHERE c.id IN $ids "
+        "MATCH (c:Chunk) WHERE c.id IN $ids WITH c "
+        "MATCH (c)-[:MENTIONS]->(e:Entity) "
         "OPTIONAL MATCH (e)-[:DEFINED_AS]->(def:Definition) "
         "RETURN c.id, e.name, e.entity_type, def.term, def.definition_text, def.source",
         params={"ids": list(chunks)},
