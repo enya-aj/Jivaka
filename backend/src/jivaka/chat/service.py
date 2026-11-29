@@ -126,5 +126,20 @@ class ChatService:
         except Exception:
             logger.exception("Translating question terms failed; matching on the Thai words only")
             return []
-        terms = raw.get("terms", []) if isinstance(raw, dict) else []
-        return [normalize_term(str(t)) for t in terms if str(t).strip()]
+        items = raw.get("terms", []) if isinstance(raw, dict) else []
+        return [normalize_term(t) for t in _strings(items) if t.strip()]
+
+
+def _strings(items) -> list[str]:
+    """Plain strings out of what the model returned. Small models sometimes
+    send objects such as {"symptom": "fever", "thai": "ไข้"} instead of
+    strings; their string values are the terms."""
+    out: list[str] = []
+    for item in items if isinstance(items, list) else [items]:
+        if isinstance(item, str):
+            out.append(item)
+        elif isinstance(item, dict):
+            out.extend(_strings(list(item.values())))
+        elif isinstance(item, list):
+            out.extend(_strings(item))
+    return out

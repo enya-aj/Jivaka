@@ -7,7 +7,7 @@ os.environ.setdefault("OLLAMA_MODEL", "test-model")
 
 # Most tests exercise endpoints without signing in; tests of sign-in itself
 # (test_auth.py) turn it back on.
-os.environ.setdefault("AUTH_ENABLED", "false")
+os.environ["AUTH_ENABLED"] = "false"
 # Ingest tests must not call a real Ollama for chunk embeddings or document
 # summaries, even where the environment turns them on (e.g. inside the
 # backend container); tests of those pass a fake embedder/summarizer.

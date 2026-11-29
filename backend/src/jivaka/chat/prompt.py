@@ -22,7 +22,7 @@ Do not fill gaps from your own knowledge.
 
 TRANSLATE_PROMPT = """List the medical terms (diseases, symptoms, drugs, procedures, tests, \
 body parts) in the question below, each translated to English, and also the original Thai terms.
-Respond with strict JSON only, and no other text: {{"terms": ["..."]}}
+Respond with strict JSON only, and no other text: a flat list of plain strings, for example {{"terms": ["dengue fever", "ไข้เลือดออก", "headache", "ปวดหัว"]}}
 
 Question:
 \"\"\"
