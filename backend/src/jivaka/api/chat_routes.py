@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from jivaka.auth.deps import current_user
 from jivaka.auth.store import ChatHistory, Conversation, User, get_store
+from jivaka.ingestion.embedder import OllamaEmbedder
 from jivaka.chat.service import ChatEvent, ChatService
 from jivaka.config import get_settings
 from jivaka.db.falkor_client import get_graph
@@ -72,7 +73,10 @@ def chat_endpoint(request: ChatRequest, user: User = Depends(current_user)) -> S
         earlier = []
 
     service = ChatService(
-        get_graph(), top_k=get_settings().retrieval_top_k, include_patients=user.can_see_patient_records
+        get_graph(),
+        top_k=get_settings().retrieval_top_k,
+        include_patients=user.can_see_patient_records,
+        embedder=OllamaEmbedder(),
     )
     events = service.answer([*earlier, {"role": "user", "content": request.question}])
     return StreamingResponse(

@@ -115,3 +115,133 @@ def test_already_verified_skips_rehash_mismatch_triggers_refetch(tmp_path: Path)
     assert downloader.already_verified(entry, stale_row) is False
 
     assert downloader.already_verified(entry, None) is False
+
+
+XML_BODY = b"<?xml version='1.0'?><root>" + b"x" * 5000 + b"</root>"
+
+
+def _range_server(body: bytes, etag: str = '"v1"', requests: list | None = None):
+    """Mock server that honours Range + If-Range like a real static host."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if requests is not None:
+            requests.append(request)
+        range_header = request.headers.get("range")
+        if_range = request.headers.get("if-range")
+        if range_header and (if_range is None or if_range == etag):
+            start = int(range_header.removeprefix("bytes=").rstrip("-"))
+            return httpx.Response(
+                206,
+                content=body[start:],
+                headers={"content-range": f"bytes {start}-{len(body) - 1}/{len(body)}", "etag": etag},
+            )
+        return httpx.Response(200, content=body, headers={"etag": etag, "content-type": "application/xml"})
+
+    return handler
+
+
+def _pause_after(n_checks: int):
+    calls = {"n": 0}
+
+    def should_pause() -> bool:
+        calls["n"] += 1
+        return calls["n"] > n_checks
+
+    return should_pause
+
+
+def _stream_in_chunks(handler, chunk_size: int = 1000):
+    """Wraps a handler so the body arrives in several chunks, giving pause a chance to fire."""
+
+    def chunked(request: httpx.Request) -> httpx.Response:
+        response = handler(request)
+        body = response.content
+        return httpx.Response(
+            response.status_code,
+            headers=response.headers,
+            stream=httpx.ByteStream(b"") if not body else _ChunkStream(body, chunk_size),
+        )
+
+    return chunked
+
+
+class _ChunkStream(httpx.SyncByteStream):
+    def __init__(self, body: bytes, size: int) -> None:
+        self.body, self.size = body, size
+
+    def __iter__(self):
+        for i in range(0, len(self.body), self.size):
+            yield self.body[i : i + self.size]
+
+
+def test_pause_keeps_partial_and_resume_appends_with_range():
+    entry = _entry()
+    requests: list[httpx.Request] = []
+    handler = _stream_in_chunks(_range_server(XML_BODY, requests=requests))
+
+    # 1 check before the request, then 3 chunks written before pausing.
+    with pytest.raises(downloader.DownloadPaused):
+        downloader.fetch_one(entry, _client(handler), should_pause=_pause_after(3))
+
+    dest = downloader.ARCHIVE_ROOT / entry.dest
+    part = dest.with_name(dest.name + ".part")
+    assert not dest.exists()
+    assert part.stat().st_size == 3000
+
+    row = downloader.fetch_one(entry, _client(handler))
+
+    assert row.status == "OK"
+    assert dest.read_bytes() == XML_BODY
+    assert row.bytes == len(XML_BODY)
+    assert requests[-1].headers["range"] == "bytes=3000-"
+    assert not part.exists()
+    assert not part.with_name(part.name + ".json").exists()
+
+
+def test_resume_restarts_from_zero_when_file_changed_upstream():
+    entry = _entry()
+    with pytest.raises(downloader.DownloadPaused):
+        downloader.fetch_one(
+            entry, _client(_stream_in_chunks(_range_server(XML_BODY, etag='"v1"'))), should_pause=_pause_after(3)
+        )
+
+    new_body = XML_BODY.replace(b"x", b"y")
+    row = downloader.fetch_one(entry, _client(_range_server(new_body, etag='"v2"')))
+
+    assert row.status == "OK"
+    assert (downloader.ARCHIVE_ROOT / entry.dest).read_bytes() == new_body
+
+
+def test_resume_restarts_from_zero_when_server_ignores_range():
+    entry = _entry()
+    with pytest.raises(downloader.DownloadPaused):
+        downloader.fetch_one(entry, _client(_stream_in_chunks(_range_server(XML_BODY))), should_pause=_pause_after(3))
+
+    def no_range(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=XML_BODY)
+
+    row = downloader.fetch_one(entry, _client(no_range))
+
+    assert row.status == "OK"
+    assert (downloader.ARCHIVE_ROOT / entry.dest).read_bytes() == XML_BODY
+
+
+def test_partial_from_a_different_url_is_discarded():
+    entry = _entry()
+    with pytest.raises(downloader.DownloadPaused):
+        downloader.fetch_one(entry, _client(_stream_in_chunks(_range_server(XML_BODY))), should_pause=_pause_after(3))
+
+    requests: list[httpx.Request] = []
+    moved = _entry(url="https://example.org/moved.xml")
+    row = downloader.fetch_one(moved, _client(_range_server(XML_BODY, requests=requests)))
+
+    assert row.status == "OK"
+    assert "range" not in requests[0].headers
+
+
+def test_pause_before_request_touches_no_network():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("should not be called")
+
+    with pytest.raises(downloader.DownloadPaused):
+        downloader.fetch_one(_entry(), _client(handler), should_pause=lambda: True)

@@ -2,7 +2,7 @@ import shutil
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
 
 from jivaka.api import jobs as job_registry
 from jivaka.auth.deps import current_user, ingest_user
@@ -82,6 +82,8 @@ def _run_ingest_job(job_id: str, path: Path, doc_type: DocType, allow_near_dupli
     job_registry.update_job(job_id, status=job_registry.JobStatus.running, progress="reading file")
 
     def check_cancel() -> None:
+        # Between chunks: park here while paused, then stop if cancelled.
+        job_registry.wait_while_paused(job_id)
         if job.cancel_requested:
             raise IngestionCancelled()
 
@@ -91,6 +93,13 @@ def _run_ingest_job(job_id: str, path: Path, doc_type: DocType, allow_near_dupli
 
     def on_progress(done: int, total: int) -> None:
         job_registry.update_job(job_id, progress=f"chunk {done}/{total}")
+        check_cancel()
+
+    def on_chunk_event(event: str, index: int, total: int) -> None:
+        job_registry.record_chunk_event(job_id, event, index, total)
+
+    def on_stage(stage: str) -> None:
+        job_registry.update_job(job_id, progress=stage)
         check_cancel()
 
     try:
@@ -103,6 +112,8 @@ def _run_ingest_job(job_id: str, path: Path, doc_type: DocType, allow_near_dupli
             on_document=on_document,
             uploaded_by=(job.uploaded_by, job.uploaded_by_name),
             allow_near_duplicate=allow_near_duplicate,
+            on_chunk_event=on_chunk_event,
+            on_stage=on_stage,
         )
         if result.duplicate:
             # Already ingested from an identical file, so this copy isn't needed.
@@ -249,6 +260,29 @@ def _discard_upload(job: job_registry.Job) -> None:
         Path(job.path).unlink(missing_ok=True)
 
 
+@router.post("/jobs/{job_id}/pause")
+async def pause_job_endpoint(job_id: str, user: User = Depends(ingest_user)) -> dict:
+    """Pauses an ingest after the chunks already being extracted are
+    written. Paused ingests still end if the backend restarts."""
+    _managed_job(job_id, user)
+    return job_registry.request_pause(job_id).to_dict()
+
+
+@router.post("/jobs/{job_id}/resume")
+async def resume_job_endpoint(job_id: str, user: User = Depends(ingest_user)) -> dict:
+    _managed_job(job_id, user)
+    return job_registry.request_resume(job_id).to_dict()
+
+
+def _managed_job(job_id: str, user: User) -> job_registry.Job:
+    job = job_registry.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if not _may_manage(user, job.uploaded_by):
+        raise HTTPException(status_code=403, detail="Only the uploader or an admin can pause or resume this ingest.")
+    return job
+
+
 @router.delete("/jobs/{job_id}")
 async def dismiss_job_endpoint(job_id: str, user: User = Depends(ingest_user)) -> dict:
     """Removes a cancelled, failed or finished job from Recent documents.
@@ -302,10 +336,20 @@ async def delete_document_endpoint(doc_id: str, user: User = Depends(ingest_user
     return {"deleted": doc_id}
 
 
+# The page draws at most this many chunks of a document. Reading a whole
+# large document (e.g. a 67k-chunk thesaurus) times out in FalkorDB, and the
+# browser's force layout couldn't draw it anyway.
+GRAPH_VIEW_MAX_CHUNKS = 100
+
+
 @router.get("/documents/{doc_id}/graph")
-async def get_graph_endpoint(doc_id: str, user: User = Depends(current_user)) -> dict:
+async def get_graph_endpoint(
+    doc_id: str,
+    max_chunks: int = Query(GRAPH_VIEW_MAX_CHUNKS, ge=1, le=1000),
+    user: User = Depends(current_user),
+) -> dict:
     graph = get_graph()
-    dump = get_document_graph(graph, doc_id)
+    dump = get_document_graph(graph, doc_id, max_chunks=max_chunks)
     if dump is None or not _may_see(user, dump.get("document", {}).get("doc_type")):
         raise HTTPException(status_code=404, detail="Document not found")
     return dump

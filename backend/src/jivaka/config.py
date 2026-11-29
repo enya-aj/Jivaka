@@ -95,6 +95,21 @@ class Settings(BaseSettings):
     def admin_email_set(self) -> set[str]:
         return {e.strip().lower() for e in self.admin_emails.split(",") if e.strip()}
 
+    # Embeddings for retrieval come from Ollama too (FalkorDB stores and
+    # searches vectors but can't generate them). bge-m3 is multilingual, so
+    # non-English (e.g. Thai) questions still land near the right chunks.
+    ollama_embed_model: str = "bge-m3"
+    # Must match ollama_embed_model's output size (bge-m3: 1024). It's baked
+    # into the FalkorDB vector index when that's first created, so changing
+    # the model later means dropping the index and re-running embed-backfill.
+    embedding_dimension: int = 1024
+    # Embed each chunk while ingesting. Turn off to ingest faster and fill
+    # the embeddings in later with `jivaka embed-backfill`.
+    ingest_embed_chunks: bool = True
+    # Have the local model write a short summary of each document when its
+    # ingest finishes (one extra call per document).
+    ingest_summaries: bool = True
+
 
 @lru_cache
 def get_settings() -> Settings:

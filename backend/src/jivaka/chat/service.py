@@ -7,6 +7,7 @@ from falkordb import Graph
 from jivaka.chat.prompt import TRANSLATE_PROMPT, build_messages
 from jivaka.ingestion.extraction.llm_client import OllamaClient
 from jivaka.ingestion.text_utils import normalize_term
+from jivaka.ingestion.embedder import Embedder
 from jivaka.retrieval.graph_search import RetrievedChunk, search
 from jivaka.retrieval.terms import extract_terms, find_pseudonyms, has_thai
 
@@ -36,12 +37,14 @@ class ChatService:
         llm: Optional[OllamaClient] = None,
         top_k: int = 6,
         include_patients: bool = True,
+        embedder: Optional[Embedder] = None,
     ):
         self.graph = graph
         self.llm = llm or OllamaClient()
         self.top_k = top_k
         # False for students: answers come from textbooks only.
         self.include_patients = include_patients
+        self.embedder = embedder
 
     def answer(self, messages: Sequence[dict]) -> Iterator[ChatEvent]:
         question = messages[-1]["content"]
@@ -73,7 +76,10 @@ class ChatService:
                 if pseudonyms:
                     break
 
-        results = search(self.graph, terms, pseudonyms, self.top_k, self.include_patients)
+        vector = self._embed(question)
+        results = search(
+            self.graph, terms, pseudonyms, self.top_k, self.include_patients, question_vector=vector
+        )
         if not results and earlier:
             follow_up_terms = list(terms)
             for text in earlier:
@@ -86,6 +92,17 @@ class ChatService:
             # records in order instead.
             results = search(self.graph, [], pseudonyms, self.top_k, self.include_patients)
         return results
+
+    def _embed(self, question: str) -> Optional[list[float]]:
+        """The question's embedding for vector search, or None if there is
+        no embedder or the call fails (then only entity matches are used)."""
+        if self.embedder is None:
+            return None
+        try:
+            return self.embedder.embed_one(question)
+        except Exception:
+            logger.exception("Embedding the question failed; using entity matches only")
+            return None
 
     def _terms(self, text: str) -> list[str]:
         terms = extract_terms(text)

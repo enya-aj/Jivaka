@@ -9,3 +9,8 @@
 .venv/
 __pycache__/
 *.pyc
+
+# Pause/resume run state - machine-local
+/.fetch-state.json
+/.fetch-run.pid
+/.pause-requested

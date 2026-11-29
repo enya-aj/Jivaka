@@ -79,6 +79,21 @@ class OllamaClient:
     def _generate_body(self, prompt: str) -> dict:
         return {"model": self.model, "prompt": prompt, "format": "json", "stream": True}
 
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        """One vector per input text, in order. Ollama's /api/embed returns
+        L2-normalized vectors, which is what the cosine vector index expects."""
+        response = self._post_pulling_if_missing("/api/embed", {"model": self.model, "input": texts})
+        return response.json()["embeddings"]
+
+    def _post_pulling_if_missing(self, path: str, payload: dict) -> httpx.Response:
+        # Ollama answers 404 when the model isn't pulled yet on this host.
+        response = self._client.post(path, json=payload)
+        if response.status_code == 404:
+            self._pull_model()
+            response = self._client.post(path, json=payload)
+        response.raise_for_status()
+        return response
+
     def _pull_model(self) -> None:
         response = self._client.post(
             "/api/pull",
