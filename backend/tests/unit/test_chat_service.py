@@ -26,11 +26,16 @@ def chunk(chunk_id="c1"):
     )
 
 
+scopes: list = []
+
+
 def fake_search(results_by_call):
     calls = []
+    scopes.clear()
 
-    def search(graph, terms, pseudonyms, top_k, include_patients=True, question_vector=None):
+    def search(graph, terms, pseudonyms, top_k, include_patients=True, question_vector=None, scope=None):
         calls.append((list(terms), list(pseudonyms)))
+        scopes.append(scope)
         return results_by_call[min(len(calls), len(results_by_call)) - 1]
 
     return search, calls
@@ -98,3 +103,13 @@ def test_pseudonym_only_question_falls_back_to_that_patients_records(monkeypatch
     list(ChatService(graph=None, llm=FakeLLM()).answer([{"role": "user", "content": "Summarise P-0001"}]))
 
     assert calls[-1] == ([], ["P-0001"])
+
+
+def test_scope_limits_every_search(monkeypatch):
+    search, calls = fake_search([[], [], []])
+    monkeypatch.setattr(service_module, "search", search)
+    history = [{"role": "user", "content": "Tell me about P-0001"}, {"role": "assistant", "content": "..."}]
+
+    list(ChatService(graph=None, llm=FakeLLM(), scope=["doc-a"]).answer([*history, {"role": "user", "content": "And now?"}]))
+
+    assert len(scopes) >= 2 and all(s == ["doc-a"] for s in scopes)

@@ -125,3 +125,14 @@ def test_chat_service_end_to_end(graph):
 
     sources = next(e.data for e in events if e.type == "sources")
     assert sources and sources[0]["source_label"].startswith("Patient P-")
+
+
+def test_scope_limits_search_to_chosen_documents(graph):
+    textbook = ingest(graph, FIXTURES_DIR / "sample_textbook_excerpt.txt", "textbook")
+    patient = ingest(graph, FIXTURES_DIR / "sample_patient_note.txt", "patient_record")
+    assert search(graph, ["amoxicillin"], top_k=10)  # found when searching everything
+
+    in_patient = search(graph, ["amoxicillin"], top_k=10, scope=[patient.document.id])
+    assert in_patient and {c.doc_id for c in in_patient} == {patient.document.id}
+    assert search(graph, ["amoxicillin"], top_k=10, scope=[textbook.document.id]) == []
+    assert search(graph, ["amoxicillin"], top_k=10, scope=[]) == []

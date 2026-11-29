@@ -136,6 +136,27 @@
   }
   button.link { background: none; border: none; color: var(--accent); cursor: pointer; font-size: 0.9rem; padding: 0; }
   button:disabled { opacity: 0.5; cursor: not-allowed; }
+  .scope-bar { max-width: 820px; margin: 0 auto 0.45rem; display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem 0.6rem; font-size: 0.82rem; color: var(--muted); position: relative; }
+  .scope-bar .scope-name { color: var(--fg); font-weight: 500; }
+  .scope-bar button.link { font-size: 0.82rem; }
+  .scope-panel {
+    position: absolute; bottom: calc(100% + 0.4rem); left: 0; z-index: 6;
+    width: min(460px, calc(100vw - 2rem)); max-height: 55vh; display: flex; flex-direction: column;
+    background: var(--bg); border: 1px solid var(--border); border-radius: 10px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.18); padding: 0.75rem; color: var(--fg);
+  }
+  .scope-panel input[type="search"] {
+    width: 100%; padding: 0.45rem 0.6rem; border: 1px solid var(--border); border-radius: 6px;
+    background: var(--bg); color: var(--fg); font: inherit; font-size: 0.85rem; margin-bottom: 0.5rem;
+  }
+  .scope-list { overflow-y: auto; flex: 1; margin: 0; padding: 0; list-style: none; }
+  .scope-list label { display: flex; gap: 0.5rem; align-items: baseline; padding: 0.25rem 0.2rem; font-size: 0.85rem; cursor: pointer; border-radius: 4px; }
+  .scope-list label:hover { background: var(--panel); }
+  .scope-list .kind { color: var(--muted); font-size: 0.75rem; white-space: nowrap; }
+  .scope-list .name { min-width: 0; overflow-wrap: anywhere; flex: 1; }
+  .scope-actions { display: flex; justify-content: space-between; align-items: center; margin-top: 0.5rem; font-size: 0.8rem; color: var(--muted); }
+  button.primary.stop { background: var(--danger); }
+  .stopped { color: var(--muted); font-size: 0.85rem; }
   .hint { max-width: 820px; margin: 0.35rem auto 0; color: var(--muted); font-size: 0.75rem; }
   aside {
     width: 380px;
@@ -217,7 +238,7 @@
     <div id="conversation">
       <div class="thread" id="thread">
         <div class="empty-state" id="empty-state">
-          Ask a question in Thai or English. Every question searches all ingested documents. For example:
+          Ask a question in Thai or English. Every question searches all ingested documents, unless you choose some under "Search in" below. For example:
           <ul>
             <li>What are the first-line treatments for type 2 diabetes?</li>
             <li>อาการของโรคไข้เลือดออกมีอะไรบ้าง</li>
@@ -228,6 +249,20 @@
     </div>
 
     <div class="composer">
+      <div class="scope-bar" id="scope-bar">
+        <span>Search in:</span>
+        <span class="scope-name" id="scope-name">all documents</span>
+        <button class="link" type="button" id="scope-btn" aria-expanded="false" aria-controls="scope-panel">Choose documents</button>
+        <button class="link" type="button" id="scope-reset" hidden>Search all again</button>
+        <div class="scope-panel" id="scope-panel" hidden>
+          <input type="search" id="scope-filter" placeholder="Filter documents…" aria-label="Filter documents" />
+          <ul class="scope-list" id="scope-list"><li class="stopped">Loading…</li></ul>
+          <div class="scope-actions">
+            <span id="scope-count"></span>
+            <span><button class="link" type="button" id="scope-none">Clear</button> · <button class="link" type="button" id="scope-done">Done</button></span>
+          </div>
+        </div>
+      </div>
       <form id="chat-form">
         <textarea id="question" rows="1" placeholder="Ask a question…" required></textarea>
         <button class="primary" type="submit" id="send-btn">Send</button>
@@ -251,6 +286,10 @@ const STATUS_TEXT = {
 let conversationId = null;
 let readOnly = false;
 let busy = false;
+// Aborts the answer being streamed (the Stop button).
+let answerController = null;
+// Document ids the next questions search, or null for all documents.
+let scope = null;
 let me = null;
 
 function el(tag, attrs = {}, children = []) {
@@ -376,7 +415,8 @@ async function* readEvents(response) {
 
 async function ask(question) {
   busy = true;
-  document.getElementById("send-btn").disabled = true;
+  answerController = new AbortController();
+  setSendButton(true);
   const emptyState = document.getElementById("empty-state");
   if (emptyState) emptyState.remove();
 
@@ -399,7 +439,8 @@ async function ask(question) {
     const res = await fetch(`${API}/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ question, conversation_id: conversationId }),
+      body: JSON.stringify({ question, conversation_id: conversationId, ...(scope ? { doc_ids: [...scope] } : {}) }),
+      signal: answerController.signal,
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
@@ -424,9 +465,15 @@ async function ask(question) {
     }
     statusNode.textContent = "";
   } catch (e) {
-    failed = true;
     statusNode.textContent = "";
-    statusNode.appendChild(el("span", { class: "error", text: `Error: ${e.message}` }));
+    if (e.name === "AbortError") {
+      // Stopped: the server keeps what was written so far (if anything).
+      failed = !text;
+      statusNode.appendChild(el("span", { class: "stopped", text: text ? "Stopped." : "Stopped before the answer started." }));
+    } else {
+      failed = true;
+      statusNode.appendChild(el("span", { class: "error", text: `Error: ${e.message}` }));
+    }
   }
 
   if (failed && startedNew) {
@@ -434,7 +481,8 @@ async function ask(question) {
     conversationId = null;
   }
   busy = false;
-  document.getElementById("send-btn").disabled = readOnly;
+  answerController = null;
+  setSendButton(false);
   loadHistory();
   document.getElementById("question").focus();
 }
@@ -442,10 +490,22 @@ async function ask(question) {
 const form = document.getElementById("chat-form");
 const input = document.getElementById("question");
 
+function setSendButton(answering) {
+  const btn = document.getElementById("send-btn");
+  btn.textContent = answering ? "Stop" : "Send";
+  btn.classList.toggle("stop", answering);
+  btn.disabled = !answering && readOnly;
+  input.required = !answering;
+}
+
 form.addEventListener("submit", (evt) => {
   evt.preventDefault();
+  if (busy) {
+    if (answerController) answerController.abort();
+    return;
+  }
   const question = input.value.trim();
-  if (!question || busy) return;
+  if (!question) return;
   input.value = "";
   input.style.height = "";
   ask(question);
@@ -472,7 +532,7 @@ const history_ = document.getElementById("history");
 function setReadOnly(owner) {
   readOnly = Boolean(owner);
   input.disabled = readOnly;
-  document.getElementById("send-btn").disabled = readOnly || busy;
+  document.getElementById("send-btn").disabled = readOnly && !busy;
   const old = document.getElementById("readonly-note");
   if (old) old.remove();
   if (readOnly) {
@@ -586,6 +646,108 @@ async function loadHistory() {
   }
   markActive();
 }
+
+// Document scope: which documents the next questions search.
+
+const PATIENT_TYPES = new Set(["patient_record", "patient_transcript"]);
+let scopeDocs = null; // [{id, label, kind}] once loaded
+
+function docLabel(doc) {
+  // Chat never shows patient filenames (they often carry the name).
+  if (PATIENT_TYPES.has(doc.doc_type)) return doc.pseudonym ? `Patient ${doc.pseudonym}` : "Patient record";
+  return doc.display_name || (doc.filename || "").replace(/^[0-9a-f]{32}_/, "") || doc.id;
+}
+
+function docKind(doc) {
+  return { textbook: "textbook", patient_record: "patient record", patient_transcript: "transcript" }[doc.doc_type] || doc.doc_type;
+}
+
+async function loadScopeDocs() {
+  if (scopeDocs) return scopeDocs;
+  const res = await fetch(`${API}/documents?limit=500`);
+  const docs = res.ok ? await res.json() : [];
+  scopeDocs = docs
+    .filter((d) => d.status !== "incomplete")
+    .map((d) => ({ id: d.id, label: docLabel(d), kind: docKind(d) }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+  return scopeDocs;
+}
+
+function renderScopeName() {
+  const name = document.getElementById("scope-name");
+  const reset = document.getElementById("scope-reset");
+  if (!scope) {
+    name.textContent = "all documents";
+    reset.hidden = true;
+    return;
+  }
+  const byId = new Map((scopeDocs || []).map((d) => [d.id, d]));
+  const picked = [...scope].map((id) => byId.get(id)).filter(Boolean);
+  name.textContent =
+    picked.length === 1 ? picked[0].label : `${scope.size} chosen document${scope.size === 1 ? "" : "s"}`;
+  reset.hidden = false;
+}
+
+function renderScopeList() {
+  const list = document.getElementById("scope-list");
+  const filter = document.getElementById("scope-filter").value.trim().toLowerCase();
+  list.textContent = "";
+  const shown = scopeDocs.filter((d) => !filter || d.label.toLowerCase().includes(filter) || d.kind.includes(filter));
+  if (!shown.length) list.appendChild(el("li", { class: "stopped", text: scopeDocs.length ? "No document matches." : "No documents ingested yet." }));
+  for (const doc of shown) {
+    const box = el("input", { type: "checkbox" });
+    box.checked = Boolean(scope && scope.has(doc.id));
+    box.addEventListener("change", () => {
+      const next = new Set(scope || []);
+      if (box.checked) next.add(doc.id);
+      else next.delete(doc.id);
+      scope = next.size ? next : null;
+      renderScopeName();
+      renderScopeCount();
+    });
+    list.appendChild(el("li", {}, [el("label", {}, [box, el("span", { class: "name", text: doc.label }), el("span", { class: "kind", text: doc.kind })])]));
+  }
+}
+
+function renderScopeCount() {
+  document.getElementById("scope-count").textContent = scope
+    ? `${scope.size} chosen`
+    : "None chosen: every document is searched";
+}
+
+async function toggleScopePanel(open) {
+  const panel = document.getElementById("scope-panel");
+  const btn = document.getElementById("scope-btn");
+  open = open === undefined ? panel.hidden : open;
+  panel.hidden = !open;
+  btn.setAttribute("aria-expanded", String(open));
+  if (!open) return;
+  await loadScopeDocs();
+  renderScopeList();
+  renderScopeCount();
+  document.getElementById("scope-filter").focus();
+}
+
+document.getElementById("scope-btn").addEventListener("click", () => toggleScopePanel());
+document.getElementById("scope-done").addEventListener("click", () => toggleScopePanel(false));
+document.getElementById("scope-filter").addEventListener("input", renderScopeList);
+document.getElementById("scope-none").addEventListener("click", () => {
+  scope = null;
+  renderScopeName();
+  renderScopeList();
+  renderScopeCount();
+});
+document.getElementById("scope-reset").addEventListener("click", () => {
+  scope = null;
+  renderScopeName();
+  toggleScopePanel(false);
+});
+document.addEventListener("keydown", (evt) => {
+  if (evt.key === "Escape") toggleScopePanel(false);
+});
+document.addEventListener("click", (evt) => {
+  if (!document.getElementById("scope-bar").contains(evt.target)) toggleScopePanel(false);
+});
 
 document.getElementById("new-chat").addEventListener("click", newChat);
 document.getElementById("history-toggle").addEventListener("click", () => history_.classList.toggle("open"));

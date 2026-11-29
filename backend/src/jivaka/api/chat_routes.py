@@ -22,11 +22,16 @@ router = APIRouter()
 # question (the most recent ones).
 HISTORY_MESSAGES = 20
 
+# Appended to an answer saved after the user stopped it part-way.
+STOPPED_MARK = " … [stopped]"
+
 
 class ChatRequest(BaseModel):
     question: str = Field(..., max_length=8000)
     # Continue this saved conversation; leave out to start a new one.
     conversation_id: Optional[str] = None
+    # Only search these documents; leave out to search all of them.
+    doc_ids: Optional[list[str]] = Field(None, max_length=500)
 
     @field_validator("question")
     @classmethod
@@ -77,6 +82,7 @@ def chat_endpoint(request: ChatRequest, user: User = Depends(current_user)) -> S
         top_k=get_settings().retrieval_top_k,
         include_patients=user.can_see_patient_records,
         embedder=OllamaEmbedder(),
+        scope=request.doc_ids,
     )
     events = service.answer([*earlier, {"role": "user", "content": request.question}])
     return StreamingResponse(
@@ -98,6 +104,7 @@ def _sse(
     answer: list[str] = []
     sources: list = []
     finished = False
+    stopped = False
     try:
         for event in events:
             if event.type == "token":
@@ -107,12 +114,20 @@ def _sse(
             elif event.type == "done":
                 finished = True
             yield frame(event.type, event.data)
+    except GeneratorExit:
+        # The page closed the stream: the user pressed Stop (or left). The
+        # generator closing also closes the model's stream, which ends its
+        # generation.
+        stopped = True
+        raise
     except Exception as exc:
         logger.exception("Chat answer failed")
         yield frame("error", str(exc))
     finally:
         if finished:
             history.add_exchange(conversation.id, question, "".join(answer), sources)
+        elif stopped and answer:
+            history.add_exchange(conversation.id, question, "".join(answer) + STOPPED_MARK, sources)
         elif not history.messages(conversation.id):
             # A brand-new conversation whose first answer failed: drop it
             # rather than leave an empty entry in the list.

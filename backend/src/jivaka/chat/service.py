@@ -38,6 +38,7 @@ class ChatService:
         top_k: int = 6,
         include_patients: bool = True,
         embedder: Optional[Embedder] = None,
+        scope: Optional[Sequence[str]] = None,
     ):
         self.graph = graph
         self.llm = llm or OllamaClient()
@@ -45,6 +46,8 @@ class ChatService:
         # False for students: answers come from textbooks only.
         self.include_patients = include_patients
         self.embedder = embedder
+        # Only search these documents (None: all the user may read).
+        self.scope = list(scope) if scope is not None else None
 
     def answer(self, messages: Sequence[dict]) -> Iterator[ChatEvent]:
         question = messages[-1]["content"]
@@ -78,19 +81,24 @@ class ChatService:
 
         vector = self._embed(question)
         results = search(
-            self.graph, terms, pseudonyms, self.top_k, self.include_patients, question_vector=vector
+            self.graph, terms, pseudonyms, self.top_k, self.include_patients, question_vector=vector, scope=self.scope
         )
         if not results and earlier:
             follow_up_terms = list(terms)
             for text in earlier:
                 follow_up_terms += self._terms(text)
             results = search(
-                self.graph, list(dict.fromkeys(follow_up_terms)), pseudonyms, self.top_k, self.include_patients
+                self.graph,
+                list(dict.fromkeys(follow_up_terms)),
+                pseudonyms,
+                self.top_k,
+                self.include_patients,
+                scope=self.scope,
             )
         if not results and pseudonyms and self.include_patients:
             # "Summarise P-0042" names no entity: give that patient's
             # records in order instead.
-            results = search(self.graph, [], pseudonyms, self.top_k, self.include_patients)
+            results = search(self.graph, [], pseudonyms, self.top_k, self.include_patients, scope=self.scope)
         return results
 
     def _embed(self, question: str) -> Optional[list[float]]:
