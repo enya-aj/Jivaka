@@ -1,8 +1,11 @@
 import json
 import logging
-from typing import Iterator, Optional
+import queue
+import threading
+from typing import AsyncIterator, Iterator, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+import anyio
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
@@ -58,7 +61,7 @@ def _readable_conversation(conversation_id: str, user: User) -> Conversation:
 
 
 @router.post("/chat")
-def chat_endpoint(request: ChatRequest, user: User = Depends(current_user)) -> StreamingResponse:
+def chat_endpoint(request: ChatRequest, http_request: Request, user: User = Depends(current_user)) -> StreamingResponse:
     """Answers the question as Server-Sent Events: `conversation` (its id
     and title), `status` (searching/writing), `sources` (the numbered chunks
     the answer may cite), `token` (answer text, streamed), then `done` - or
@@ -86,10 +89,61 @@ def chat_endpoint(request: ChatRequest, user: User = Depends(current_user)) -> S
     )
     events = service.answer([*earlier, {"role": "user", "content": request.question}])
     return StreamingResponse(
-        _sse(events, history, conversation, request.question),
+        _stream(http_request, _sse(events, history, conversation, request.question)),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+_END = object()
+
+
+async def _stream(http_request: Request, frames: Iterator[str], poll_seconds: float = 0.05) -> AsyncIterator[str]:
+    """Runs the answer in its own thread and forwards its frames, checking
+    between frames whether the page is still there. When the page goes
+    (Stop, or the tab closed) the thread is told to stop: it closes the
+    answer, which ends the model's stream and saves what was written so far.
+    Waiting for the server to notice on its own isn't reliable: depending
+    on the server, a dropped connection can leave the answer half-run."""
+    out: queue.Queue = queue.Queue(maxsize=256)
+    stop = threading.Event()
+
+    def produce() -> None:
+        try:
+            for frame in frames:
+                while not stop.is_set():
+                    try:
+                        out.put(frame, timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+                if stop.is_set():
+                    break
+        finally:
+            frames.close()
+            try:
+                out.put_nowait(_END)
+            except queue.Full:
+                pass
+
+    threading.Thread(target=produce, name="chat-answer", daemon=True).start()
+    last_check = anyio.current_time()
+    try:
+        while True:
+            if anyio.current_time() - last_check >= poll_seconds:
+                last_check = anyio.current_time()
+                if await http_request.is_disconnected():
+                    return
+            try:
+                item = out.get_nowait()
+            except queue.Empty:
+                await anyio.sleep(poll_seconds)
+                continue
+            if item is _END:
+                return
+            yield item
+    finally:
+        stop.set()
 
 
 def _sse(
@@ -124,6 +178,9 @@ def _sse(
         logger.exception("Chat answer failed")
         yield frame("error", str(exc))
     finally:
+        close = getattr(events, "close", None)
+        if close:
+            close()  # ends the model's stream if the answer was cut short
         if finished:
             history.add_exchange(conversation.id, question, "".join(answer), sources)
         elif stopped and answer:

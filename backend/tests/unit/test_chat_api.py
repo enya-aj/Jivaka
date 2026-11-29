@@ -1,3 +1,5 @@
+import threading
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -208,3 +210,42 @@ def test_stop_before_any_answer_drops_a_new_conversation(store):
     stream.close()
 
     assert history.get(conversation.id) is None
+
+
+def test_stream_stops_the_answer_when_the_page_goes(store):
+    import asyncio
+
+    history = ChatHistory(store)
+    conversation = history.create(DOCTOR.email, "fever?")
+    produced = []
+
+    def events():
+        yield ChatEvent("sources", [])
+        for i in range(1000):
+            produced.append(i)
+            yield ChatEvent("token", f"t{i} ")
+
+    class Page:
+        def __init__(self):
+            self.checks = 0
+
+        async def is_disconnected(self):
+            self.checks += 1
+            return len(produced) >= 3
+
+    async def run():
+        got = []
+        async for frame in chat_routes._stream(Page(), chat_routes._sse(events(), history, conversation, "fever?"), 0.01):
+            got.append(frame)
+            await asyncio.sleep(0.05)  # a slow page, so the queue fills and gets polled
+        return got
+
+    asyncio.run(run())
+    for _ in range(50):
+        if history.messages(conversation.id):
+            break
+        threading.Event().wait(0.05)
+
+    messages = history.messages(conversation.id)
+    assert messages[-1]["content"].endswith(chat_routes.STOPPED_MARK)
+    assert len(produced) < 1000  # the answer was not run to the end
