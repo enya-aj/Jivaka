@@ -17,6 +17,8 @@
     }
   }
   * { box-sizing: border-box; }
+  /* Keep the hidden attribute working on elements whose class sets display. */
+  [hidden] { display: none !important; }
   body {
     margin: 0; background: var(--bg); color: var(--fg);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, "Noto Sans Thai", "Sarabun", sans-serif;
